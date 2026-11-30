@@ -457,6 +457,10 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       res.body.indexOf('端口: ' + PORT) !== -1 && res.body.indexOf('dsh web PID: 4242') !== -1);
     check('control page needs no external assets',
       !/src="https?:|href="https?:|@import/.test(res.body));
+    check('control page cannot be framed (frame-ancestors + X-Frame-Options)',
+      res.headers['x-frame-options'] === 'DENY'
+      && String(res.headers['content-security-policy'] || '').indexOf("frame-ancestors 'none'") !== -1,
+      JSON.stringify({ xfo: res.headers['x-frame-options'], csp: res.headers['content-security-policy'] }));
 
     // A port file is ours, but the page must escape whatever it interpolates:
     // proof that a corrupt/hostile value cannot inject markup.
