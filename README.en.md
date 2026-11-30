@@ -502,7 +502,9 @@ npm test                                      # full: harness first, then every 
 npm run test:ci                               # CI / publish gate: skips startup-grace, restart-loop, update-gate, harness
 node test/run-suite.js --list                 # print the plan, run nothing (both modes)
 node test/run-suite.js --ci --only web-auth   # only files whose path contains that string
-node test/run-suite.js --timeout 600000       # per-file timeout, 15 min by default
+node test/run-suite.js --timeout 600000       # one timeout for every file (overrides the budgets below)
+node test/run-suite.js --budget web-auth=90000   # one-off budget for a single file (repeatable)
+node test/run-suite.js --slowest 5            # summary lists N slowest files (default 3, 0 = off)
 ```
 
 **Why not an `&&` chain.** `test` / `test:ci` used to be two long
@@ -516,8 +518,43 @@ runs exactly that command, so one flake became one red release.
 `test/run-suite.js` gives each file **its own child process**, prints a per-file
 `PASS` / `FAIL (exit N)` / `TIMEOUT` banner, **keeps going after a failure**, and
 ends with a (file, duration, result) summary that exits non-zero if anything
-failed. The per-file timeout (15 min by default, `--timeout`) kills the whole
-process **group**, so a watchdog / `dsh web` the test spawned is not left behind.
+failed. A timeout kills the whole process **group**, so a watchdog / `dsh web`
+the test spawned is not left behind.
+
+**Timeouts are per-file budgets, not one global 15-minute cap.** One file in the
+suite legitimately dominates it (measured 2026-11-30, mode `ci`):
+
+```
+test/pluginless-health.test.js    5m57s    <- this one file is 6 files' worth
+test/web-auth-refresh.test.js     1m07s
+test/restart-request.test.js        47s    (up to 1m24s when the box is loaded)
+the other 18 files                 < 3s
+```
+
+A single cap is wrong in both directions: tight enough for a loaded machine
+means `pluginless-health` crosses it and a TIMEOUT reads like a broken test;
+loose enough for that file (25 min) means a genuinely hung 3-second file takes
+25 minutes to be reported. So the runner carries a `PER_FILE_TIMEOUT_MS` table
+that gives **only** the genuinely slow files their own budget (each entry with a
+one-line reason); everything else keeps the 15-minute `DEFAULT_TIMEOUT_MS`.
+
+Precedence, highest first:
+
+1. `--timeout` on the command line — overrides **everything** (the "this box is
+   slow today" switch);
+2. `--budget <file-stem>=<ms>` — a one-off budget for one file, repeatable;
+3. the `PER_FILE_TIMEOUT_MS` table (today only `pluginless-health`: 25 min,
+   ~4x its measured time);
+4. the 15-minute default.
+
+**A `TIMEOUT` is not a `FAIL`.** The per-file banner prints
+`=== TIMEOUT  test/pluginless-health.test.js  [25m03s]   # killed at its 25m00s budget (per-file)`,
+the summary keeps TIMEOUT separate from FAIL and adds a block saying how long
+the file ran before SIGTERM and which budget it hit — it is **not** listed under
+`failing files` (that line only lists real failures). The exit code is still
+non-zero. The summary also prints the N slowest files (`--slowest`, default 3,
+`0` disables it): a new name at the top of that list is the signal that a budget
+is stale.
 
 **Adding a test file needs no script edit**: drop `test/<name>.test.js` into
 `test/` and it is discovered (`*.test.js`, sorted; `test/harness.js` is the
@@ -534,7 +571,10 @@ correctness requirement.
 The runner is covered too (`test/runner-self.test.js`, part of both modes): it
 builds throw-away pass/fail/crash/hang fixtures and asserts that later files
 still run, that the counts and exit code are right, that a hang is reported as
-`TIMEOUT`, and that `--list` runs nothing.
+`TIMEOUT` (never `FAIL`) and the run continues, and that `--list` runs nothing.
+It also drives millisecond budgets to pin "a file over its own budget times out
+while the others are untouched", "`--timeout` beats the per-file budget" and
+"the slow tail is ordered by measured time and leaves the fast files out".
 ### v0.1.36 — macOS/Homebrew resilience, persisted install settings, stop marker (issue #13)
 
 **Symptom** (issue #13, macOS + Homebrew node 26 + dsh 0.2.x): after `brew upgrade node` the LaunchAgent pointed at
