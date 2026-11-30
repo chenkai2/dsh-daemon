@@ -57,7 +57,7 @@ check('every ws.register(...) site was parsed as a route',
 
 for (const route of routes) {
   check('route ' + route.path + ' declares auth explicitly',
-    /auth:\s*'anonymous'/.test(route.body),
+    /auth:\s*'(?:anonymous|required)'/.test(route.body),
     'omitting auth means WebAuthPolicy "required" => 401 to the cookie-less watchdog probe');
 }
 
@@ -80,6 +80,20 @@ check('/dsh-daemon/activity is anonymous (the idle-window probe sends no cookie)
 const commandRoute = routes.find((r) => r.path === '/dsh-daemon/command');
 check('the /dsh-daemon/command route rejects Origin-bearing requests (CSRF guard)',
   !!commandRoute && /req\.headers\.origin/.test(commandRoute.body) && /writeHead\(403/.test(commandRoute.body));
+
+// ---- v0.1.37: the restart entry is session-gated, never anonymous ----------
+// These routes are called from a browser with the GUI session cookie, so
+// 'required' is correct here (unlike the cookie-less watchdog probes above).
+// A regression to 'anonymous' would expose a restart to any local process or
+// cross-site request that can reach the port.
+const restartRoute = routes.find((r) => r.path === '/dsh-daemon/restart');
+const uiRoute = routes.find((r) => r.path === '/dsh-daemon/ui');
+check('the /dsh-daemon/restart route exists', !!restartRoute);
+check('/dsh-daemon/restart declares auth: required',
+  !!restartRoute && /auth:\s*'required'/.test(restartRoute.body) && !/auth:\s*'anonymous'/.test(restartRoute.body));
+check('the /dsh-daemon/ui route exists', !!uiRoute);
+check('/dsh-daemon/ui declares auth: required',
+  !!uiRoute && /auth:\s*'required'/.test(uiRoute.body) && !/auth:\s*'anonymous'/.test(uiRoute.body));
 
 // ---- the reason is documented, so a later cleanup does not undo it --------
 check('source documents why auth is required (WebAuthPolicy / authPolicy)',
