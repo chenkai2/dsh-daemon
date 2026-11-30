@@ -75,7 +75,7 @@ The currently running session is never touched by install/uninstall.
    `~/.dsh/profiles/web/cordis.patch.yml`, or boot fails with
    `duplicate loader entry id: dsh-daemon`.
 
-   The seven `dsh_daemon_*` tools then become available to every agent — just
+   The nine `dsh_daemon_*` tools then become available to every agent — just
    ask the agent to run `dsh_daemon_install`.
 
 To upgrade later: `dsh plugin --profile web update @chenkai114/dsh-daemon`
