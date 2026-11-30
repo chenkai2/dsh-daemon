@@ -296,7 +296,12 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
     "restart done". The trade is bounded: at worst one reload into a still-starting GUI (= the
     behaviour before this feature), never a fake failure, never a hang.
   Advancing is guarded by **nonce + generation**: a newer key press (different nonce) or a
-  self-heal relaunch (different `gen`) is never rewritten by a stale flow.
+  self-heal relaunch (different `gen`) is never rewritten by a stale flow. The phase is
+  **monotonic** within one nonce (`requested < consumed < healthy < settled`), and `settled` /
+  `failed` / `skipped` are **absorbing**: an older observation is dropped instead of overwriting a
+  terminal state (`failed`/`skipped` are never laundered into success by a late `spawn` result),
+  and the fast path's `spawn` result is a **phase-less diagnostic merge** that may attach to any
+  rung - including a terminal one - but never moves it.
 - **Degrade rule**: seeing only `healthy`, the client and the control page show "restart done,
   waiting for the plugins to settle..." and keep polling; with no `settled` within 60s they reload
   anyway and say so ("no readiness signal after 60s") - never hang, never claim completion.
@@ -309,8 +314,14 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
   restarts again and kills a GUI that is seconds from being ready, and at <15s it writes `skipped`
   while the first caller only sees a nonce mismatch - so NEITHER page reloads. `settled` is
   finished and never blocks the next press.
-- Status writes are tmp+rename atomic (a reader never sees half a JSON document); nonces are
-  restricted to `[A-Za-z0-9_-]{1,64}` and invalid ones are dropped with a log line.
+- Status writes are tmp+rename atomic (a reader never sees half a JSON document) and the
+  read-modify-write is serialized by a **short lock** `.daemon-restart.status.lock`
+  (`<epoch-ms>:<pid>`; the critical section is two file operations, a dead owner or a 5 s old lock
+  is reclaimed at once, and a writer that cannot take it simply skips the update - status is
+  diagnostic and never blocks a restart). The plugin and the watchdog are two processes and both
+  use that lock plus the same monotonic merge, so "read the old record, someone advances it, write
+  the old phase back" can no longer happen. Nonces are restricted to `[A-Za-z0-9_-]{1,64}` and
+  invalid ones are dropped with a log line.
 - There is ONE nonce source: the route writes it into status(requested), the request file and the
   fast path's `--nonce=`, and consumed/healthy/settled/failed reuse it, so one click cannot restart twice.
 - A nonce mismatch returns `409 {phase:'mismatch'}`; the client/page shows "another restart took
@@ -373,7 +384,8 @@ daemon/
 ├── .daemon-stopped        # pause flag: watchdog will not restart the server
 ├── .daemon-restart.lock   # restart-in-progress marker `<epoch-ms>:<pid>` (TTL 120 s; dead owner reclaimed at once)
 ├── .daemon-restart.request   # restart request from the Web UI/tool {nonce, port, at} (150 s TTL; atomically consumed by the next tick)
-├── .daemon-restart.status    # nonce-scoped restart outcome {nonce, phase, at, port, gen, error?, spawn?}
+├── .daemon-restart.status.lock   # short-lived read-modify-write lock `<epoch-ms>:<pid>` (TTL 5 s; dead owner reclaimed at once)
+├── .daemon-restart.status    # nonce-scoped restart outcome {nonce, phase, at, port, gen, error?, spawn?}; phase is monotonic, settled/failed/skipped are absorbing
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # claimed request (deleted after consumption; stale leftovers cleaned after 120 s)
 ├── .dsh-watchdog.pid      # watchdog PID
 ├── .dsh-web.pid           # daemon-managed web server PID

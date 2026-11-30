@@ -242,7 +242,11 @@ dsh-daemon logs — dsh web startup diagnostics
     会留下一条 `'timeout'` 记录 —— 页面据此说「插件可能仍在加载」而**不**说「重启完成」。
     取舍是有界的：最多像本功能之前那样刷新进一个还在启动的 GUI，**永不**假报失败、永不挂死。
   推进受 **nonce + 代次** 双重保护：更新的按键（不同 nonce）或自愈重启（不同 `gen`）的记录
-  绝不会被旧流程改写。
+  绝不会被旧流程改写。**阶段单调**：同一 nonce 内只会沿
+  `requested < consumed < healthy < settled` 前进，`settled` / `failed` / `skipped` 是**吸收态**
+  （终态不会被更旧的观察覆盖，`failed`/`skipped` 尤其不会因为一条迟到的 `spawn` 结果被"洗成"
+  成功）；快路径的 `spawn` 结果只做**无 phase 的诊断合并**，因此可以附在任意阶段（含终态）上，
+  但永远不移动阶段。
 - **降级规则**：客户端与控制页在只看到 `healthy` 时显示「重启完成，正在等待插件就绪…」并
   继续轮询；60 秒内没有 `settled` 就**照旧刷新**并说明「已等待 60 秒仍未收到插件就绪信号」——
   不挂死，也不谎报完成。`failed` / `skipped` / 409（被接管）/ 轮询超时的处理不变；旧 watchdog
@@ -252,7 +256,11 @@ dsh-daemon logs — dsh web startup diagnostics
   （~20s），所以路由的进行中守卫把它一并算进去（`409` + 剩余时间）。否则第二个外部请求在这
   个窗口里会被接受：≥15s 会真的再重启一次、把快就绪的 GUI 杀掉；<15s 会写一条 `skipped`，
   而第一个调用方只会拿到 nonce 不匹配 —— 两边都不刷新。`settled` 是终态，不阻挡下一次按键。
-- 状态写入用 tmp+rename（读不到半截 JSON）；nonce 只接受 `[A-Za-z0-9_-]{1,64}`，不合法直接丢弃并记日志。
+- 状态写入用 tmp+rename（读不到半截 JSON）；读-改-写另外持有**短锁** `.daemon-restart.status.lock`
+  （内容 `<epoch-ms>:<pid>`，临界区只有两次文件操作；owner 已死或超过 5 秒可立即回收，拿不到锁
+  就跳过这次状态更新 —— 状态是诊断，永不阻断重启）。plugin 与 watchdog 是**两个进程**，两边
+  都走同一把锁 + 同一套单调合并，所以「读到旧记录 → 别人推进 → 写回旧阶段」不可能再发生。
+  nonce 只接受 `[A-Za-z0-9_-]{1,64}`，不合法直接丢弃并记日志。
 - nonce 只有一个来源：路由生成后同时写进 status(requested)、请求文件、`--nonce=` 快路径参数，
   后续 consumed/healthy/settled/failed 全部沿用同一个值；不会出现一次点击重启两次。
 - 状态接口对 nonce 不匹配返回 `409 {phase:'mismatch'}`：客户端/页面按终态显示「已有更新的重启
@@ -305,7 +313,8 @@ daemon/
 ├── .daemon-stopped        # 暂停标记：watchdog 不再重启服务
 ├── .daemon-restart.lock   # 重启进行中标记 `<epoch-ms>:<pid>`（TTL 120 秒；owner 已死可立即回收）
 ├── .daemon-restart.request   # Web/工具写入的重启请求 {nonce, port, at}（150 秒 TTL；下一 tick 原子消费）
-├── .daemon-restart.status    # nonce 作用域的重启结果 {nonce, phase, at, port, gen, error?, spawn?}
+├── .daemon-restart.status    # nonce 作用域的重启结果 {nonce, phase, at, port, gen, error?, spawn?}；phase 单调，settled/failed/skipped 为吸收态
+├── .daemon-restart.status.lock   # 状态读-改-写短锁 `<epoch-ms>:<pid>`（TTL 5 秒；owner 已死可立即回收）
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # 已被抢占的请求（消费后即删；异常残留 120 秒后清理）
 ├── .dsh-watchdog.pid      # watchdog PID
 ├── .dsh-web.pid           # 托管 web 服务 PID
