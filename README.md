@@ -191,12 +191,12 @@ dsh-daemon logs — dsh web startup diagnostics
 
 1. **设置 → 通用（General）→ 更新（Updates）** 分组里的一行「重启 DSH web」。
    它由手写的 `lib/client.js` 提供（闭包工厂 + `window.__ModuleLoader__.load`，只
-   `require('react')`，**没有新增构建链**）。按钮先确认，再 `POST` 下面的路由，然后轮询
-   `/health`：**只有先观察到一次探测失败**（旧进程真的停了）才把 200 当恢复并自动刷新；
-   若停机窗口恰好夹在两次探测之间（一直 200），按成功 reload，只给中性提示「未观察到明显中断
-   （可能恢复得很快）」——绝不把成功报成失败。轮询上限 8 分钟（覆盖
-   watchdog 的 5 分钟启动宽限），cookie 按 **host** 作用域而不是端口、签名 key 持久，
-   所以重启后登录态保持。
+   `require('react')`，**没有新增构建链**）。按钮先查 `/dsh-daemon/activity`：有回合/作业在跑时
+   会**二次确认**并说明数量。确认后 `POST` 重启路由拿到 `nonce`，再轮询
+   `/dsh-daemon/restart-status?nonce=...`：只有 watchdog 把**本次 nonce**写成 `healthy` 才刷新；
+   `failed`/超时会明确报失败并指向 `dsh-daemon logs`。**不再用 `/health` 200 猜结果**（旧进程
+   也会 200）。轮询上限由服务端按 `DSH_DAEMON_STARTUP_GRACE` 推导（默认 8 分钟，永远 ≥
+   启动宽限 + 2 分钟）；cookie 按 **host** 作用域、签名 key 持久，重启后登录态保持。
    > **这是最后一次需要打开终端重启。** host 半边（几乎每个版本都会改 `lib/index.js`）升级后
    > 仍需重启一次才生效，但入口就在 Web 上；新 client row 也需要一次 entry 重建才会出现。
    > 之后 client bundle 的更新由 client-hmr 的 stat 轮询自动生效、旧行由 `ctx.effect` 释放，
@@ -209,10 +209,39 @@ dsh-daemon logs — dsh web startup diagnostics
 3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后分离重启」，描述里明确写了要先告知用户
    会重启当前会话所在的服务。
 
+#### 请求文件兜底与可判定结果
+
+- 路由/工具在返回 `202` 前写入两份状态：`.daemon-restart.request`（`{nonce, port, at}`）与
+  `.daemon-restart.status`（`phase: requested`）。watchdog 每个 tick 检查请求文件，
+  **先原子 rename 抢占/消费再执行重启**（consume-then-act），所以重启进程中途被杀也不会留下
+  文件导致无限重启；重复 tick 不会二次重启。
+- tick 会校验 payload 的 `port`（防止多 profile/错误实例消费）与 TTL（90 秒），
+  stop/uninstall 遗留的文件不会在 reinstall 后触发莫名重启。
+- 快路径仍优先：`detached` 原生 spawn（POSIX 即 `setsid`）；`require` 不可用时按 dsr 的阶梯
+  python3（`start_new_session=True`）→ perl（`POSIX::setsid`）→ `setsid -f` → 最后才 nohup，
+  并明确警告「可能被 `kill(-pgid)` 连坐，靠请求文件兜底」。
+- 重启锁带 owner PID：owner 被杀（正是连坐场景）时下个 tick 立即回收，而不是干等 120s TTL。
+- watchdog 完成后写一条可判定日志：
+  `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=request-file nonce=<nonce>`
+  （失败是 `[restart] failed: unhealthy ...`）。`dsh-daemon logs` 里 grep `[restart] done:` 即可判定。
+- `GET /dsh-daemon/restart-status?nonce=...`（`auth: 'required'`）只返回非敏感字段
+  （nonce/phase/at/port/gen/error/spawn 摘要），供客户端或脚本核对本次重启。`gen` 是
+  `.dsh-web.started` 代次锚点，nonce 仍是主标识。
+- nonce 只有一个来源：路由生成后同时写进 status(requested)、请求文件、`--nonce=` 快路径参数，
+  后续 consumed/healthy/failed 全部沿用同一个值；不会出现一次点击重启两次。
+- 状态接口对 nonce 不匹配返回 `409 {phase:'mismatch'}`：客户端/页面按终态显示「已有更新的重启
+  请求接管」，不会一路重试到超时。
+- **旧 watchdog 降级**：升级后若生成物尚未重生成（不认识请求文件/状态），202 会带
+  `fallback:false` 并在 message/日志里提示 `dsh_daemon_reinstall`；此时快路径仍会重启，但
+  没有兜底与结果记录（客户端会明确显示「结果未知」而不是假装成功）。
+- **已知限制**：状态目录是 `$DSH_HOME/daemon`（不按 profile 分），多个 profile 共享同一
+  `DSH_HOME` 时靠请求 payload 的 `port` 校验避免错消费；两个 profile 恰好同端口仍可能互相影响。
+
 #### 路由与安全模型
 
-- `POST /dsh-daemon/restart` 与 `GET /dsh-daemon/ui` 都声明 **`auth: 'required'`**：只有带
-  DSH 会话 cookie 的已认证 GUI 会话能调用（不是像 `/health` 那样的匿名路由）。
+- `POST /dsh-daemon/restart`、`GET /dsh-daemon/ui` 与 `GET /dsh-daemon/restart-status` 都声明
+  **`auth: 'required'`**：只有带 DSH 会话 cookie 的已认证 GUI 会话能调用（不是像 `/health`
+  那样的匿名路由）。
 - 重启路由额外做**严格同源比较**：请求带 `Origin` 时，只允许它与本请求的 `Host` 完全一致
   （scheme 为 http/https，host/port 逐字比较），否则 `403`。**不能照抄**
   `/dsh-daemon/command` 的「带 Origin 就 403」守卫 —— 浏览器对**同源 POST 也会带 `Origin`**。
@@ -222,8 +251,8 @@ dsh-daemon logs — dsh web startup diagnostics
   pid/端口簿记与健康等待），**不会**在 handler 里直接杀进程 —— 否则响应还没写完进程就没了。
 - 未安装（没有 `watchdog.js`）→ `409` + `dsh_daemon_install`；监控已暂停（`.daemon-stopped`）
   → `409` + `dsh_daemon_start`；两种情况都不会 spawn。
-- 控制页对所有插值做 HTML 转义，并带 CSP 与 `nosniff`；脚本只请求同源的 `/health` 与
-  `/dsh-daemon/restart`。
+- 控制页对所有插值做 HTML 转义，并带 CSP 与 `nosniff`；脚本只请求同源的
+  `/dsh-daemon/activity`、`/dsh-daemon/restart` 与 `/dsh-daemon/restart-status`。
 
 > 需要 dsh 暴露 `webServer.register`（0.1.x / 0.2.x 均可用）。在 dsh < `0.2.2-rc.3` 这类没有
 > `WebAuthPolicy` 的构建上，`auth` 声明会被忽略，此时唯一守卫是严格同源比较；这与
@@ -324,10 +353,19 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
 **交付**：
 
 - `POST /dsh-daemon/restart`（`auth: 'required'`）：严格同源比较（`Origin` 与 `Host` 一致），
-  先回 `202 {ok, restarting, port, inMs}`，约 500ms 后由生成的 watchdog `--restart` 分离执行；
-  未安装 / 已暂停回 `409` + 可操作原因。**没有**新增第二套重启机制。
+  先写入 nonce 作用域的请求/状态文件，再回 `202 {ok, requested, nonce, busy, pollTimeoutMs}`，
+  约 3s 后由生成的 watchdog `--restart` 分离执行；未安装 / 已暂停 / 已有重启在飞都回 `409` +
+  可操作原因。**没有**新增第二套重启机制。
+- 请求文件保底：watchdog 每个 tick 原子消费 `.daemon-restart.request` 并按自己的重启路径执行，
+  因此快路径被 `kill(-pgid)` 连坐时按钮最多晚一个 tick 生效（不再有 126s 空窗）；consume-then-act
+  保证中途被杀也不会无限重启，payload 的 `port` + 90 秒 TTL 防止跨 profile/遗留文件误触发。
+- 回退阶梯照 `dsh-restart-bg.sh`：`detached` spawn → python3 `start_new_session` → perl
+  `POSIX::setsid` → `setsid -f` → 最后 nohup 并告警；锁带 owner PID，owner 被杀时立即回收。
+- `GET /dsh-daemon/restart-status?nonce=...`：只返回 nonce/phase/at/port/error/spawn 摘要；
+  客户端与页面据此判定成功/失败，不再用 `/health` 200 猜测。
+- watchdog 写可判定结果行：`[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=…`。
 - `GET /dsh-daemon/ui`：自包含控制页（内联 CSS、HTML 转义、CSP），按钮 + 状态行，
-  `/health` 恢复后自动刷新。
+  有回合/作业在跑时二次确认；按 nonce 状态自动刷新。
 - `lib/client.js` + `package.json` 的 `dsh.client` / `exports`：设置 → 通用 → 更新 里的
   「重启 DSH web」一行。手写闭包工厂，只 `require('react')`，无构建链；顶层先检查
   `window.__ModuleLoader__.load`（facade 缺失时静默 no-op），工厂体与 `apply` 再包
@@ -341,17 +379,20 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
   `"./cordis.patch.yml"` 各自仍在）。
 - `status` / `dsh_daemon_status` 打印控制页地址。
 
-**测试** `test/restart-entry.test.js`（已进 `test:ci`）：mock ctx 内验证 202 / 403 / 409、
-无 spawn（`DSH_DAEMON_TEST_SPAWN_LOG` 测试缝，绝不重启任何东西）、控制页转义、client 闭包
-工厂的 `id` / `require` 白名单 / `__ModuleLoader__.load`，以及 `exports` 经真实
-`node_modules` 的解析契约（缺 `./package.json` 会让 client-modules 抛
-`ERR_PACKAGE_PATH_NOT_EXPORTED`，进而拖垮 host fiber）。
+**测试**：`test/restart-entry.test.js`（mock ctx）覆盖 202/403/409、请求+状态文件、锁新鲜度、
+busy 二次确认、启动梯子、控制页内联脚本的真实行为（vm 驱动假 DOM/fetch）以及 client 闭包工厂；
+`test/restart-request.test.js` 用真实生成的 watchdog + 假 dsh web 验证「一个请求只重启一次、
+消费后删除、重复 tick 不再重启、owner 被杀后由下个 tick 接管、`start` 清理暂停期请求、
+TTL/端口守卫」，两者都已进
+`test:ci`。
 
-**已知边界**：新 client row 需要一次 entry 重建才会出现 —— 所以 0.1.37 安装后仍需重启**一次**
+**已知边界**：升级后的第一个窗口内，若生成物还是旧协议（`fallback:false`），请求文件兜底与
+nonce 状态不可用，需 `dsh_daemon_reinstall` 一次；新 client row 需要一次 entry 重建才会出现 —— 所以 0.1.37 安装后仍需重启**一次**
 （点控制页/GUI 按钮，或 `dsh-daemon restart`）；**这是最后一次需要打开终端**。host 半边
 （`lib/index.js`）之后的版本升级仍需要重启一次才生效，但入口就在 Web 上；client bundle 的更新
 由 client-hmr 自动生效。在 dsh < `dsh-v0.2.2-rc.3`（没有 `WebAuthPolicy`）的构建上，路由与
-控制页仍可用，只是 `auth` 声明被忽略。
+控制页仍可用，只是 `auth` 声明被忽略。状态目录不按 profile 分，多 profile 共享 `DSH_HOME` 时
+依赖请求 payload 的 `port` 校验（同端口仍可能互相影响）。
 
 ### v0.1.35 — 健康行显示 uptime
 
