@@ -404,6 +404,10 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
   contract test, not by a runtime catch.
 - A `dsh_daemon_restart` tool (returns first, restarts detached ~2 s later, and warns that it
   restarts the server hosting the current session).
+- `exports` keeps the `./lib/*` wildcard: before this release the package had no `exports`
+  map, so `require('@chenkai114/dsh-daemon/lib/…')` worked; narrowing it would be a breaking
+  change, so the subpath stays (alongside `"."`, `"./client"`, `"./package.json"` and
+  `"./cordis.patch.yml"`).
 - `status` / `dsh_daemon_status` print the control-page URL.
 
 **Test** `test/restart-entry.test.js` (added to `test:ci`): in a mocked ctx it covers

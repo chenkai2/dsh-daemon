@@ -329,6 +329,9 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
   的 `resolveMeta` 直接 throw，且 core 没有 try/catch —— 那条链路靠「清单正确 + 解析契约测试」
   保证，运行期 catch 对它无效。
 - `dsh_daemon_restart` 工具（先返回、约 2s 后分离重启；描述明确警告会断开当前会话）。
+- `exports` 保留 `./lib/*` 通配：本版之前包没有 `exports`，`require('@chenkai114/dsh-daemon/lib/…')`
+  这类旧用法可用；直接收窄是破坏性变更，所以保留该子路径（`"."`、`"./client"`、`"./package.json"`、
+  `"./cordis.patch.yml"` 各自仍在）。
 - `status` / `dsh_daemon_status` 打印控制页地址。
 
 **测试** `test/restart-entry.test.js`（已进 `test:ci`）：mock ctx 内验证 202 / 403 / 409、

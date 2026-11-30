@@ -193,12 +193,20 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       resolved.root = resolver.resolve('@chenkai114/dsh-daemon');
       resolved.pkg = resolver.resolve('@chenkai114/dsh-daemon/package.json');
       resolved.client = resolver.resolve('@chenkai114/dsh-daemon/client');
+      resolved.libIndex = resolver.resolve('@chenkai114/dsh-daemon/lib/index.js');
+      resolved.libClient = resolver.resolve('@chenkai114/dsh-daemon/lib/client.js');
     } catch (e) {
       resolved.error = e.message;
     }
     check('the package root resolves through exports["."]', resolved.root === path.join(root, 'lib', 'index.js'), resolved.error || resolved.root);
     check('the manifest resolves through exports["./package.json"]', resolved.pkg === path.join(root, 'package.json'), resolved.error || resolved.pkg);
     check('the client bundle resolves through exports["./client"]', resolved.client === path.join(root, 'lib', 'client.js'), resolved.error || resolved.client);
+    // Before v0.1.37 the package had no `exports` at all, so direct lib/ paths
+    // were importable. Narrowing the map without "./lib/*" would be breaking.
+    check('the legacy lib/ subpaths stay resolvable ("./lib/*")',
+      resolved.libIndex === path.join(root, 'lib', 'index.js')
+      && resolved.libClient === path.join(root, 'lib', 'client.js'),
+      resolved.error || (resolved.libIndex + ' / ' + resolved.libClient));
 
     // ---- lib/client.js: a real closure-factory bundle, no build chain -----
     const clientPath = path.join(root, 'lib', 'client.js');
