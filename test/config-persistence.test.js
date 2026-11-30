@@ -41,6 +41,8 @@ fs.writeFileSync(path.join(fakeDsh, 'package.json'),
   JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }, null, 2), 'utf8');
 
 const registered = [];
+// Injected atomic-rename failure for the S6 discriminator below.
+let failMv = false;
 let failures = 0;
 function check(name, cond, extra) {
   if (cond) { console.log('  [ok]   ' + name); return; }
@@ -56,6 +58,9 @@ function makeCtx() {
   const shell = {
     resolve(request) { return Object.assign({}, request, { workdir: process.cwd(), timeoutMs: request.timeoutMs || 30000 }); },
     async run(spec) {
+      if (failMv && spec.command.indexOf('mv -f ') === 0 && spec.command.indexOf('config.json') !== -1) {
+        return { exitCode: 1, stdout: { text: '', truncated: false }, stderr: { text: 'injected rename failure', truncated: false } };
+      }
       let stdout = '', stderr = '', exitCode = 0;
       try {
         stdout = execFileSync('/bin/bash', ['-c', spec.command], {
@@ -136,6 +141,8 @@ function forceRegenerate() {
     fs.mkdirSync(home, { recursive: true });
     const plugin = require(path.join(root, 'lib', 'index.js'));
     await plugin.apply(makeCtx());
+    const t = plugin.__test;
+    const p = t.paths({ home, dshHome, port: PORT });
     const install = registered.find((t) => t.name === 'dsh_daemon_install');
     await install.execute({ port: PORT }, {});
     killSpawned();
@@ -152,6 +159,16 @@ function forceRegenerate() {
     check('npmRegistry / trustedHost / startupGraceMs 都是解析后的值',
       s.npmRegistry === 'https://registry.example.test' && s.trustedHost === 'cfg.example.test' && s.startupGraceMs === 90000,
       JSON.stringify(s));
+    if (process.platform !== 'win32') {
+      check('S6/2 config.json 以 0600 落盘（可能含 registry 凭据）',
+        (fs.statSync(configJson).mode & 0o777) === 0o600, (fs.statSync(configJson).mode & 0o777).toString(8));
+    }
+    check('S6/1 原子写 tmp 名字带 pid 且每次唯一', typeof t.configTmpPath === 'function' && (() => {
+      const a = t.configTmpPath(p);
+      const b = t.configTmpPath(p);
+      return a !== b && a.indexOf('.' + process.pid + '.') !== -1 && /\.tmp$/.test(a);
+    })(), typeof t.configTmpPath === 'function' ? t.configTmpPath(p) : '<missing>');
+    check('S6/1 不会使用固定的 config.json.tmp', !fs.existsSync(configJson + '.tmp'));
 
     // ---- hard exclude: operational switches are not settings -------------
     const rawConfig = fs.existsSync(configJson) ? fs.readFileSync(configJson, 'utf8') : '';
@@ -189,6 +206,24 @@ function forceRegenerate() {
       text.indexOf('const NPM_REGISTRY = "https://registry.example.test";') !== -1 &&
       text.indexOf('const STARTUP_GRACE_MS = 90000;') !== -1);
 
+    // ---- S1/7: a CORRUPT config.json is salvaged, not reset to defaults --
+    // A half-written file used to fall back to restart/6h and overwrite the
+    // record, silently losing download/1m — the same loss S6 exists to prevent.
+    fs.writeFileSync(configJson, '{"version":1,"settings":', 'utf8');
+    await plugin.apply(makeCtx());
+    const healedCorrupt = await waitFor(() => {
+      try { return !!JSON.parse(fs.readFileSync(configJson, 'utf8')).settings; } catch (e) { return false; }
+    }, 10000);
+    const healedSettings = healedCorrupt ? JSON.parse(fs.readFileSync(configJson, 'utf8')).settings : {};
+    check('S7-corrupt 损坏 config.json 后 boot 仍保留 download/60000',
+      healedCorrupt && healedSettings.updateMode === 'download' && healedSettings.updateIntervalMs === 60000,
+      JSON.stringify(healedSettings).slice(0, 200));
+    const corruptLog = fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '';
+    check('S7-corrupt 日志说明 unreadable 后从 watchdog 抢救',
+      corruptLog.indexOf('config.json unreadable') !== -1 &&
+      corruptLog.indexOf('config.json corrupt') !== -1,
+      corruptLog.split('\n').filter((l) => l.indexOf('config.json') !== -1).slice(-3).join(' | '));
+
     // ---- a value that really changes logs one line ----------------------
     process.env.DSH_DAEMON_UPDATE_MODE = 'restart';
     forceRegenerate();
@@ -207,7 +242,6 @@ function forceRegenerate() {
     // The CLI forwards every DSH_DAEMON_* from the invoking shell, including
     // empty ones. `DSH_DAEMON_TRUSTED_HOST= dsh-daemon install` must clear the
     // persisted host, not silently inherit it again.
-    const t = plugin.__test;
     delete process.env.DSH_DAEMON_TRUSTED_HOST;
     delete process.env.DSH_DAEMON_NPM_REGISTRY;
     await t.doInstall(PORT, { DSH_DAEMON_TRUSTED_HOST: '', DSH_DAEMON_NPM_REGISTRY: '' });
@@ -258,7 +292,21 @@ function forceRegenerate() {
       JSON.stringify(salvagedSettings));
     check('S1 抢救写一行日志',
       fs.readFileSync(watchdogLog, 'utf8').indexOf('settings salvaged from existing watchdog (config.json missing)') !== -1);
-    check('S6 config.json 原子写不残留 .tmp', !fs.existsSync(configJson + '.tmp'));
+    const tmpFiles = () => fs.readdirSync(daemonDir).filter((f) => /^config\.json\..*\.tmp$/.test(f));
+    check('S6 config.json 原子写不残留 .tmp', tmpFiles().length === 0, tmpFiles().join(','));
+
+    // ---- S6 test discriminator: when the atomic rename FAILS, the previous
+    // config.json must stay byte-identical and the staged tmp must be removed.
+    // A plain writeFile implementation overwrites the file here and fails.
+    const beforeBuf = fs.readFileSync(configJson);
+    const beforeSettings = JSON.parse(beforeBuf.toString()).settings;
+    failMv = true;
+    await t.persistConfig(p, Object.assign({}, beforeSettings, { updateMode: 'download', updateIntervalMs: 1234 }));
+    failMv = false;
+    check('S6 rename 失败时旧 config.json 逐字节未变', fs.readFileSync(configJson).equals(beforeBuf));
+    check('S6 rename 失败后清理 tmp', tmpFiles().length === 0, tmpFiles().join(','));
+    check('S6 rename 失败写一行日志',
+      fs.readFileSync(watchdogLog, 'utf8').indexOf('could not replace config.json') !== -1);
   } finally {
     killSpawned();
     try { execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }

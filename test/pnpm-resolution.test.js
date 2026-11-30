@@ -144,8 +144,15 @@ function makeCtx() {
       /if \(!logged\) \{[\s\S]*?FS\.writeFileSync\(NO_PM_STATE/.test(script));
     check('不再裸 spawn pnpm（旧实现 return { cmd: \'pnpm\' } 的回归守卫）',
       script.indexOf("return { cmd: 'pnpm', shell: win }") === -1);
-    check('没有 npm install 回退（明确的取舍：不改变 profile/lockfile 语义）',
-      script.indexOf("'install'") === -1 || script.indexOf('runNpmInstall') === -1);
+    // For real: no npm fallback anywhere in the update path. The previous
+    // `indexOf("'install'") === -1 || …` form was vacuously true when the
+    // script had no 'install' string at all, so it tested nothing.
+    check('没有 npm 回退：不 spawn/exec npm', !/CP\.(?:spawn|execFileSync|execSync)\(\s*['"](?:npm|npm\.cmd)['"]/.test(script));
+    check('没有 npm 回退：不执行 npm install/update 命令',
+      !/\bnpm(?:\.cmd)?\s+(?:install|update)\b/.test(script));
+    check('更新仍然只走 pnpm（或 corepack pnpm）',
+      script.indexOf("args.push('update', PACKAGE_NAME + '@' + latest") !== -1 &&
+      script.indexOf("if (bin.viaCorepack) args.push('pnpm');") !== -1);
     check('corepack 回退以 `pnpm` 作为第一个参数',
       script.indexOf("if (bin.viaCorepack) args.push('pnpm');") !== -1);
 
@@ -162,6 +169,13 @@ function makeCtx() {
     check('ExecStart 解析支持反斜杠转义的空格',
       parsedEscaped && parsedEscaped[0] === '/opt/My Node/bin/node' && parsedEscaped[1] === '/home/a b/watchdog.js',
       JSON.stringify(parsedEscaped));
+    // systemd treats % as a specifier even inside quotes; HOME containing % must
+    // round-trip as %% on write and back to % when parsed for drift comparison.
+    check('systemdQuote 把 % 转义为 %%', t.systemdQuote('/home/a%b/node') === '"/home/a%%b/node"',
+      t.systemdQuote('/home/a%b/node'));
+    const parsedPercent = t.systemdExecStartArgs('ExecStart=' + t.systemdQuote('/home/a%b/node') + ' /w\n');
+    check('%% 往返解析回字面 %（drift 比较不抖）',
+      parsedPercent && parsedPercent[0] === '/home/a%b/node', JSON.stringify(parsedPercent));
   } finally {
     try { execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }
   }

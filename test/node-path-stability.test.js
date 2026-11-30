@@ -96,6 +96,14 @@ function makeCtx() {
       (await t.stableNodePath('/Users/me/.nvm/versions/node/v22/bin/node', () => false)) === '/Users/me/.nvm/versions/node/v22/bin/node');
     check('Windows 反斜杠路径不会被误判为 Cellar',
       (await t.stableNodePath('C:\\Program Files\\nodejs\\node.exe', () => false)) === 'C:\\Program Files\\nodejs\\node.exe');
+    // A pathological Windows path that DOES contain \Cellar\ must not be
+    // rewritten: the POSIX rewrite would return C:/bin/node and drop .exe.
+    check('Windows 形态的 \\Cellar\\ 路径原样返回（不丢 .exe）',
+      (await t.stableNodePath('C:\\Cellar\\node\\v1\\bin\\node.exe', (p) => p === 'C:/bin/node'))
+        === 'C:\\Cellar\\node\\v1\\bin\\node.exe');
+    check('platform=win32 时 Cellar 分支不生效',
+      (await t.stableNodePath('/opt/homebrew/Cellar/node/v1/bin/node', () => true, 'win32'))
+        === '/opt/homebrew/Cellar/node/v1/bin/node');
 
     // ---- rendered LaunchAgent: ProgramArguments[0] is the stable path ----
     const cfg = { home, dshHome, nodePath: '/opt/homebrew/bin/node', dshBin: '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/lib/bin.js', pnpmBin: '', port: 3088 };

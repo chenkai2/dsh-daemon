@@ -216,6 +216,20 @@ function killSpawned() {
     await sleep(600);
     check('F7 advisory 只记一次', advisoryCount() === advisoryBefore + 1,
       'count=' + advisoryCount());
+
+    // S3 follow-up: restoring PATH re-arms the advisory; removing it again must
+    // speak again (the marker is cleared while PATH is present).
+    const withPath = noPathPlist.replace('</dict>\n</plist>',
+      '  <key>PATH</key>\n  <string>/usr/bin:/bin</string>\n</dict>\n</plist>');
+    fs.writeFileSync(plist, withPath, 'utf8');
+    await plugin.apply(makeCtx([]));
+    const markerGone = await waitFor(
+      () => !fs.existsSync(path.join(daemonDir, '.daemon-path-advisory')), 10000);
+    check('F7 PATH 恢复后清除 advisory 标记', markerGone);
+    fs.writeFileSync(plist, noPathPlist, 'utf8');
+    await plugin.apply(makeCtx([]));
+    const readvised = await waitFor(() => advisoryCount() === advisoryBefore + 2, 10000);
+    check('F7 PATH 再次缺失时重新提示', readvised, 'count=' + advisoryCount());
     } else {
       console.log('  [skip] F3/F2 注册自愈（仅 macOS：断言对象是 LaunchAgent plist）');
     }
