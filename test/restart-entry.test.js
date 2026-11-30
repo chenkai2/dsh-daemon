@@ -286,6 +286,70 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('client apply survives a hot update (old row released, new one registers)',
       hotUpdateError === null && clientCtx.rows.length === 1 && clientCtx.effects.length === 2,
       String(hotUpdateError || ('rows=' + clientCtx.rows.length + ' effects=' + clientCtx.effects.length)));
+
+    // ---- fix(2): recovery is only believed after an observed interruption ----
+    const probeState = clientExports.__test && clientExports.__test.restartProbeOutcome;
+    const watchRestart = clientExports.__test && clientExports.__test.watchRestart;
+    check('client exposes the recovery state machine for tests',
+      typeof probeState === 'function' && typeof watchRestart === 'function');
+    // The old process answers 200 before the watchdog stops it; only a failed
+    // probe proves the listener went away, and only then is 200 recovery.
+    check('a 200 from the OLD process is not recovery (wait until a probe fails)',
+      typeof probeState === 'function' && probeState(false, true, 1000) === 'wait',
+      typeof probeState === 'function' ? String(probeState(false, true, 1000)) : 'missing');
+    check('a failed probe is the interruption', typeof probeState === 'function' && probeState(false, false, 2000) === 'down');
+    check('only after the interruption is a 200 recovery', typeof probeState === 'function' && probeState(true, true, 3000) === 'restored');
+    check('an all-200 window is "unobserved", never "restored"',
+      typeof probeState === 'function' && probeState(false, true, 6000) === 'unobserved',
+      typeof probeState === 'function' ? String(probeState(false, true, 6000)) : 'missing');
+    check('the poll window exceeds the watchdog 5-minute startup grace',
+      !!(clientExports.__test && clientExports.__test.POLL_TIMEOUT_MS > 5 * 60 * 1000));
+    check('the poll window is 8 minutes', !!(clientExports.__test && clientExports.__test.POLL_TIMEOUT_MS === 8 * 60 * 1000));
+    check('the minimum observation window is ~5s', !!(clientExports.__test && clientExports.__test.MIN_OBSERVE_MS === 5000));
+
+    // Drive the real watcher with a fake clock/fetch: 200 (old) -> refused -> 200.
+    async function runWatch(results) {
+      let at = 0;
+      let index = 0;
+      const queue = [];
+      const done = [];
+      const updates = [];
+      watchRestart(0, {
+        now: () => at,
+        setTimeout: (fn) => { queue.push(fn); },
+        fetch: () => {
+          const step = results[Math.min(index, results.length - 1)];
+          index += 1;
+          return step === 'refused'
+            ? Promise.reject(new Error('ECONNREFUSED'))
+            : Promise.resolve({ ok: step === 'ok' });
+        },
+        onUpdate: () => updates.push('down'),
+        onDone: (outcome) => done.push(outcome),
+      });
+      while (queue.length > 0 && done.length === 0) {
+        const tick = queue.shift();
+        at += 1000;
+        tick();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      return { done, updates, at };
+    }
+    if (typeof watchRestart === 'function') {
+      const interrupted = await runWatch(['ok', 'refused', 'ok']);
+      check('watcher: 200 -> refused -> 200 reports restored only after the outage',
+        interrupted.done.length === 1 && interrupted.done[0] === 'restored' && interrupted.updates.length === 1,
+        JSON.stringify(interrupted));
+      const uninterrupted = await runWatch(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
+      check('watcher: an all-200 sequence reports "unobserved", not success',
+        uninterrupted.done.length === 1 && uninterrupted.done[0] === 'unobserved',
+        JSON.stringify(uninterrupted));
+    } else {
+      check('watcher: 200 -> refused -> 200 reports restored only after the outage', false, 'watchRestart missing');
+      check('watcher: an all-200 sequence reports "unobserved", not success', false, 'watchRestart missing');
+    }
     check('client factory swallows failures instead of breaking its fiber', /catch \(err\)/.test(clientSrc));
 
     // ---- route handler: same origin accepted, response 202, restart queued --
@@ -373,6 +437,14 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('control page POSTs to the authenticated restart route', res.body.indexOf('fetch("/dsh-daemon/restart"') !== -1);
     check('control page polls /health and reloads after recovery',
       res.body.indexOf('fetch("/health"') !== -1 && res.body.indexOf('location.reload()') !== -1);
+    check('control page does not trust a 200 before observing an interruption',
+      res.body.indexOf('MIN_OBSERVE_MS') !== -1 && res.body.indexOf('outcome(sawDown, res.ok') !== -1
+      && res.body.indexOf('sawDown = true') !== -1);
+    check('control page reports an unobserved restart instead of claiming success',
+      res.body.indexOf('未观察到服务中断') !== -1);
+    check('control page timeout covers the 5-minute startup grace and points at dsh-daemon logs',
+      res.body.indexOf('POLL_TIMEOUT_MS = 8 * 60 * 1000') !== -1
+      && res.body.indexOf('dsh-daemon logs（dsh_daemon_logs）') !== -1);
     check('control page shows the port and the tracked web PID',
       res.body.indexOf('端口: ' + PORT) !== -1 && res.body.indexOf('dsh web PID: 4242') !== -1);
     check('control page needs no external assets',
