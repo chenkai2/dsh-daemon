@@ -18,7 +18,13 @@
 // =========================================================
 //  * Serial by default. The tests bind TCP ports and several spawn a real
 //    watchdog / `dsh web`; parallelising them by default would trade one flaky
-//    class for another. `--timeout` applies per file, not per run.
+//    class for another. Timeouts apply per file, not per run.
+//  * Per-file timeout BUDGETS, not one global cap. The suite has one file that
+//    legitimately dominates (`pluginless-health`, ~6 min against every other
+//    file's < 3 s), so a single cap has to be either too tight for that file on
+//    a loaded box or too loose to report a hung trivial file quickly. The table
+//    below gives that one file headroom; everything else keeps the 15 min
+//    default. Precedence is documented on resolveTimeout().
 //  * File discovery, not a list: `test/*.test.js`, sorted. Adding a test file
 //    needs no edit here and no edit to package.json. The only per-mode tables
 //    are the skip sets below, each with the reason it exists.
@@ -33,6 +39,8 @@
 //   node test/run-suite.js --list          # print the plan, run nothing
 //   node test/run-suite.js --only web-auth # run files whose path matches
 //   node test/run-suite.js --timeout 600000
+//   node test/run-suite.js --budget web-auth=60000  # one-off per-file budget
+//   node test/run-suite.js --slowest 5     # summary lists the N slowest files
 //   node test/run-suite.js --dir /tmp/fx   # test-only: discover *.test.js there
 //
 // Exit code: 0 only when every planned file passed.
@@ -47,6 +55,34 @@ const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 // Grace between SIGTERM and SIGKILL when a file times out. Long enough for a
 // test to run its own `finally` cleanup, short enough to not stall a run.
 const KILL_GRACE_MS = 5000;
+// How many entries the final summary's slow tail lists. `--slowest <n>` changes
+// it, `--slowest 0` turns it off.
+const DEFAULT_SLOWEST = 3;
+
+// ---------------------------------------------------------------------------
+// Per-file timeout budgets. Keyed by file STEM (`pluginless-health` matches
+// `test/pluginless-health.test.js`, and a `--dir` fixture's basename), so a
+// budget cannot silently stop matching after a rename of the directory.
+//
+// This table replaces the global cap FOR ONE FILE ONLY. Every entry carries the
+// reason it exists: this is the only place that answers "why does this file get
+// 25 minutes?" when someone reads it at 2am.
+//
+// Measured on an idle machine (mode `ci`, 2026-11-30):
+//   pluginless-health  5m57s   <- next slowest file: web-auth-refresh 1m07s
+//   web-auth-refresh   1m07s
+//   restart-request      47s   (up to 1m24s when other suites share the box)
+//   all other files     < 3s
+// ---------------------------------------------------------------------------
+const PER_FILE_TIMEOUT_MS = {
+  // Boots a real `dsh web` plus the generated watchdog with NO plugins installed
+  // and waits out the plugin-less boot path before asserting the health route.
+  // ~6 min on an idle machine: it is 6 files' worth of the suite on its own, and
+  // concurrent suites on the same box push it toward the 15 min default. 25 min
+  // is ~4x the measured time — enough headroom that a TIMEOUT here means "hung",
+  // not "the machine was busy".
+  'pluginless-health': 25 * 60 * 1000,
+};
 
 // The child currently running, so Ctrl-C can take its process group down with
 // us instead of leaving a `dsh web` behind on a fixed port.
@@ -114,19 +150,36 @@ const SPECIAL_STEPS = {
 function usage() {
   return [
     'usage: node test/run-suite.js [--ci] [--only <substr>] [--list]',
-    '                             [--timeout <ms>] [--dir <path>]',
+    '                             [--timeout <ms>] [--budget <stem>=<ms>]...',
+    '                             [--slowest <n>] [--dir <path>]',
     '',
     '  --ci            run the CI plan (npm run test:ci): skips the long/stateful files',
     '  --only <substr> only files whose path contains <substr> (local iteration)',
     '  --list          print the resolved plan and exit without running anything',
-    '  --timeout <ms>  per-file timeout, default ' + DEFAULT_TIMEOUT_MS + ' ms (15 min)',
+    '  --timeout <ms>  one timeout for EVERY file; overrides the per-file budgets below',
+    '  --budget <s>=<ms>  one-off per-file budget (repeatable), e.g. --budget web-auth=60000',
+    '  --slowest <n>   final summary lists the n slowest files (default ' + DEFAULT_SLOWEST + ', 0 = off)',
     '  --dir <path>    test-only: discover *.test.js in <path> instead of test/',
+    '',
+    'Timeout precedence (highest first): --timeout, then --budget, then the',
+    'PER_FILE_TIMEOUT_MS table in this file, then the default '
+      + DEFAULT_TIMEOUT_MS + ' ms (15 min).',
   ].join('\n');
 }
 
 function parseArgs(argv) {
   const opts = {
-    mode: 'full', only: null, list: false, timeoutMs: DEFAULT_TIMEOUT_MS, dir: null, help: false,
+    mode: 'full',
+    only: null,
+    list: false,
+    // null means "no --timeout given": that is what lets the per-file table win
+    // over the default. An explicit --timeout (even 15 min) overrides every
+    // per-file budget, which is the documented escape hatch.
+    timeoutMs: null,
+    budgets: new Map(),
+    slowest: DEFAULT_SLOWEST,
+    dir: null,
+    help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -136,16 +189,31 @@ function parseArgs(argv) {
       i += 1;
       return v;
     };
+    const takeMs = (name, raw) => {
+      const ms = Number(raw);
+      if (!Number.isFinite(ms) || ms <= 0) {
+        throw new Error(name + ' needs a positive number of ms, got ' + raw);
+      }
+      return ms;
+    };
     if (arg === '--ci') opts.mode = 'ci';
     else if (arg === '--list') opts.list = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--only') opts.only = takeValue('--only');
     else if (arg === '--dir') opts.dir = path.resolve(takeValue('--dir'));
-    else if (arg === '--timeout') {
-      const raw = takeValue('--timeout');
-      const ms = Number(raw);
-      if (!Number.isFinite(ms) || ms <= 0) throw new Error('--timeout needs a positive number of ms, got ' + raw);
-      opts.timeoutMs = ms;
+    else if (arg === '--timeout') opts.timeoutMs = takeMs('--timeout', takeValue('--timeout'));
+    else if (arg === '--budget') {
+      const raw = takeValue('--budget');
+      const eq = raw.indexOf('=');
+      if (eq <= 0) throw new Error('--budget needs <file-stem>=<ms>, got ' + raw);
+      // Accept `web-auth`, `web-auth.test.js` and `test/web-auth.test.js`.
+      const stem = path.basename(raw.slice(0, eq)).replace(/\.test\.js$/, '');
+      opts.budgets.set(stem, takeMs('--budget ' + stem, raw.slice(eq + 1)));
+    } else if (arg === '--slowest') {
+      const raw = takeValue('--slowest');
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) throw new Error('--slowest needs a non-negative integer, got ' + raw);
+      opts.slowest = n;
     } else throw new Error('unknown argument: ' + arg);
   }
   return opts;
@@ -160,6 +228,24 @@ function shortLabel(absPath, dir) {
   return path.join(path.basename(dir), rel); // "test/foo.test.js" for the default dir
 }
 
+// The ONE place timeout precedence lives:
+//   1. an explicit `--timeout` on the command line — overrides everything (it is
+//      the escape hatch: "this box is slow, give every file 40 minutes");
+//   2. a one-off `--budget <stem>=<ms>`;
+//   3. the PER_FILE_TIMEOUT_MS table above (each entry with its reason);
+//   4. the 15 min default.
+// Returns the effective ms plus a short source tag, which the run header,
+// `--list`, the TIMEOUT banner and the summary all print. A TIMEOUT must say
+// WHICH budget it hit, otherwise "which timeout was that?" is a grep exercise.
+function resolveTimeout(stem, opts) {
+  if (opts.timeoutMs !== null) return { ms: opts.timeoutMs, source: '--timeout' };
+  if (stem && opts.budgets.has(stem)) return { ms: opts.budgets.get(stem), source: '--budget' };
+  if (stem && Object.prototype.hasOwnProperty.call(PER_FILE_TIMEOUT_MS, stem)) {
+    return { ms: PER_FILE_TIMEOUT_MS[stem], source: 'per-file' };
+  }
+  return { ms: DEFAULT_TIMEOUT_MS, source: 'default' };
+}
+
 function buildPlan(opts) {
   const mode = MODES[opts.mode];
   const dir = opts.dir || DEFAULT_DIR;
@@ -167,6 +253,10 @@ function buildPlan(opts) {
   const skipped = [];
 
   const matchesOnly = (label) => !opts.only || label.includes(opts.only);
+  const push = (entry) => {
+    const t = resolveTimeout(entry.stem, opts);
+    entries.push(Object.assign({ timeoutMs: t.ms, timeoutSource: t.source }, entry));
+  };
 
   // Special steps only belong to the repo's own test directory.
   if (!opts.dir) {
@@ -178,7 +268,7 @@ function buildPlan(opts) {
       if (mode.skip[key]) { skipped.push({ label: step.label, reason: mode.skip[key] }); continue; }
       if (!mode.special.includes(key)) continue;
       if (!matchesOnly(step.label)) continue;
-      entries.push({ label: step.label, argv: step.argv, kind: 'special', why: step.why });
+      push({ label: step.label, argv: step.argv, kind: 'special', why: step.why, stem: key });
     }
   }
 
@@ -196,10 +286,20 @@ function buildPlan(opts) {
     if (!matchesOnly(label)) continue;
     // Relative to ROOT for the repo's own suite (readable ps output); absolute
     // for --dir fixtures, which may live anywhere.
-    entries.push({ label, argv: [opts.dir ? path.join(dir, name) : path.join('test', name)], kind: 'test' });
+    push({
+      label,
+      argv: [opts.dir ? path.join(dir, name) : path.join('test', name)],
+      kind: 'test',
+      stem,
+    });
   }
 
-  return { mode, dir, entries, skipped, discovered: names.length };
+  // `stems` lets main() warn about a --budget that matches nothing (a typo'd
+  // `--budget pluginless-healht=…` must not look like it was applied).
+  return {
+    mode, dir, entries, skipped, discovered: names.length,
+    stems: names.map((n) => n.replace(/\.test\.js$/, '')).concat(Object.keys(SPECIAL_STEPS)),
+  };
 }
 
 function printPlan(plan, opts) {
@@ -207,18 +307,62 @@ function printPlan(plan, opts) {
   out.push('mode: ' + plan.mode.label + '  (' + plan.mode.npmScript + ')');
   out.push('dir:  ' + plan.dir);
   if (opts.only) out.push('only: ' + JSON.stringify(opts.only));
+  out.push('per-file timeout: ' + formatTimeoutPolicy(opts));
   out.push('');
   out.push('plan (' + plan.entries.length + ' step' + (plan.entries.length === 1 ? '' : 's')
     + ', ' + plan.skipped.length + ' skipped, ' + plan.discovered + ' *.test.js discovered):');
   plan.entries.forEach((e, i) => {
-    out.push('  ' + String(i + 1).padStart(2) + '. ' + e.label + (e.why ? '   # ' + e.why : ''));
+    // Only annotate entries that do NOT use the default, so the plan stays
+    // readable and the overrides are the thing that stands out.
+    const budget = e.timeoutSource === 'default'
+      ? ''
+      : '   [timeout ' + fmtDuration(e.timeoutMs) + ' from ' + e.timeoutSource + ']';
+    out.push('  ' + String(i + 1).padStart(2) + '. ' + e.label + budget + (e.why ? '   # ' + e.why : ''));
   });
+  const declared = Object.keys(PER_FILE_TIMEOUT_MS);
+  if (declared.length) {
+    out.push('');
+    out.push('per-file budgets declared in this runner (default ' + fmtDuration(DEFAULT_TIMEOUT_MS) + '):');
+    for (const stem of declared) {
+      out.push('  ' + stem + ': ' + fmtDuration(PER_FILE_TIMEOUT_MS[stem]));
+    }
+  }
   if (plan.skipped.length) {
     out.push('');
     out.push('skipped by ' + plan.mode.label + ' mode:');
     for (const s of plan.skipped) out.push('  - ' + s.label + ': ' + s.reason);
   }
   process.stdout.write(out.join('\n') + '\n');
+}
+
+// One-line description of the resolved timeout policy, shared by the run header
+// and `--list`, so both answer "what is actually being applied?".
+function formatTimeoutPolicy(opts) {
+  if (opts.timeoutMs !== null) {
+    return fmtDuration(opts.timeoutMs) + ' for every file (--timeout, overrides per-file budgets)';
+  }
+  const declared = Object.keys(PER_FILE_TIMEOUT_MS);
+  const extra = opts.budgets.size
+    ? '; --budget: ' + Array.from(opts.budgets, (kv) => kv[0] + ' ' + fmtDuration(kv[1])).join(', ')
+    : '';
+  return fmtDuration(DEFAULT_TIMEOUT_MS) + ' default; per-file: '
+    + (declared.length
+      ? declared.map((s) => s + ' ' + fmtDuration(PER_FILE_TIMEOUT_MS[s])).join(', ')
+      : 'none')
+    + extra;
+}
+
+// A declared budget whose file was renamed or deleted must not fail silently:
+// the file would quietly fall back to the 15 min default and the table would be
+// a lie. Only meaningful for the repo's own suite (a --dir fixture run has
+// different file names on purpose).
+function warnStaleBudgets(plan) {
+  const known = new Set(plan.stems);
+  for (const stem of Object.keys(PER_FILE_TIMEOUT_MS)) {
+    if (known.has(stem)) continue;
+    process.stderr.write('run-suite: warn: per-file budget "' + stem
+      + '" matches no test file (renamed or deleted?) — it falls back to the default\n');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -236,8 +380,9 @@ function fmtDuration(ms) {
 
 // Run one entry to completion (or timeout). Output is streamed as it arrives:
 // a silently buffered test is a test whose hang you cannot see.
-function runEntry(entry, timeoutMs) {
+function runEntry(entry) {
   return new Promise((resolve) => {
+    const timeoutMs = entry.timeoutMs;
     const started = Date.now();
     let timedOut = false;
     let hardKillTimer = null;
@@ -262,8 +407,8 @@ function runEntry(entry, timeoutMs) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      process.stdout.write('\n--- TIMEOUT after ' + fmtDuration(timeoutMs) + ': killing ' + entry.label
-        + ' (process group) ---\n');
+      process.stdout.write('\n--- TIMEOUT after ' + fmtDuration(timeoutMs) + ' (budget from '
+        + entry.timeoutSource + '): killing ' + entry.label + ' (process group) ---\n');
       killGroup('SIGTERM');
       hardKillTimer = setTimeout(() => {
         process.stdout.write('--- still alive after ' + fmtDuration(KILL_GRACE_MS) + ': SIGKILL ---\n');
@@ -303,11 +448,17 @@ function printResult(entry, r) {
   const tag = r.status === 'PASS' ? 'PASS'
     : r.status === 'TIMEOUT' ? 'TIMEOUT'
       : 'FAIL (' + r.detail + ')';
-  const line = '\n=== ' + tag + '  ' + entry.label + '  [' + fmtDuration(r.ms) + ']\n';
+  // A TIMEOUT is not a FAIL, and the banner has to say so without the reader
+  // having to look up the timeout policy: name the budget it hit and where that
+  // budget came from.
+  const note = r.status === 'TIMEOUT'
+    ? '   # killed at its ' + fmtDuration(entry.timeoutMs) + ' budget (' + entry.timeoutSource + ')'
+    : '';
+  const line = '\n=== ' + tag + '  ' + entry.label + '  [' + fmtDuration(r.ms) + ']' + note + '\n';
   process.stdout.write(line);
 }
 
-function printSummary(results, plan, totalMs) {
+function printSummary(results, plan, totalMs, slowestN) {
   const passed = results.filter((r) => r.status === 'PASS').length;
   const timedOut = results.filter((r) => r.status === 'TIMEOUT').length;
   const failed = results.length - passed - timedOut;
@@ -326,12 +477,30 @@ function printSummary(results, plan, totalMs) {
   lines.push(rule);
   lines.push(' ' + passed + ' passed, ' + failed + ' failed, ' + timedOut + ' timed out'
     + '  (total ' + fmtDuration(totalMs) + ', mode ' + plan.mode.label + ')');
+  // The slow tail is what tells the next person whether a budget is stale: if
+  // the overridden file is now #3 and something else is #1, the table is wrong.
+  if (slowestN > 0 && results.length > 1) {
+    const slowest = results.slice().sort((a, b) => b.ms - a.ms).slice(0, slowestN);
+    lines.push(' slowest ' + slowest.length + ': ' + slowest
+      .map((r) => path.basename(r.entry.label) + ' ' + fmtDuration(r.ms)).join(', '));
+  }
   if (plan.skipped.length) {
     lines.push(' skipped: ' + plan.skipped.map((s) => path.basename(s.label)).join(', '));
   }
-  if (failed || timedOut) {
+  // Keep the two outcomes on separate lines: a TIMEOUT means "the file hung or
+  // the box was too slow", a FAIL means "the file said no". Lumping them under
+  // "failing files" is what made a slow machine read like a broken test.
+  if (timedOut) {
     lines.push('');
-    lines.push(' failing files: ' + results.filter((r) => r.status !== 'PASS')
+    lines.push(' timed out (killed, NOT a test failure — hung file or overloaded box):');
+    for (const r of results.filter((x) => x.status === 'TIMEOUT')) {
+      lines.push('   ' + r.entry.label + ': ran ' + fmtDuration(r.ms) + ' before SIGTERM,'
+        + ' budget ' + fmtDuration(r.entry.timeoutMs) + ' from ' + r.entry.timeoutSource);
+    }
+  }
+  if (failed) {
+    lines.push('');
+    lines.push(' failing files: ' + results.filter((r) => r.status === 'FAIL')
       .map((r) => r.entry.label).join(', '));
   }
   lines.push('');
@@ -356,6 +525,8 @@ async function main() {
     return 2;
   }
 
+  if (!opts.dir) warnStaleBudgets(plan);
+
   if (opts.list) { printPlan(plan, opts); return 0; }
 
   if (!plan.entries.length) {
@@ -364,9 +535,18 @@ async function main() {
     return 2;
   }
 
+  if (opts.budgets.size && opts.timeoutMs === null) {
+    const known = new Set(plan.stems);
+    const unknown = Array.from(opts.budgets.keys()).filter((s) => !known.has(s));
+    if (unknown.length) {
+      process.stderr.write('run-suite: warn: --budget names no planned test file: '
+        + unknown.join(', ') + '\n');
+    }
+  }
+
   process.stdout.write('dsh-daemon suite: ' + plan.entries.length + ' file'
     + (plan.entries.length === 1 ? '' : 's') + ', mode ' + plan.mode.label
-    + ', node ' + process.version + ', per-file timeout ' + fmtDuration(opts.timeoutMs) + '\n');
+    + ', node ' + process.version + ', per-file timeout ' + formatTimeoutPolicy(opts) + '\n');
   if (plan.skipped.length) {
     process.stdout.write('skipped (' + plan.mode.label + '): '
       + plan.skipped.map((s) => path.basename(s.label)).join(', ')
@@ -377,12 +557,12 @@ async function main() {
   const results = [];
   for (const entry of plan.entries) {
     process.stdout.write('\n▶ ' + entry.label + '\n');
-    const r = await runEntry(entry, opts.timeoutMs);
+    const r = await runEntry(entry);
     printResult(entry, r);
     results.push(Object.assign({ entry }, r));
   }
   const totalMs = Date.now() - started;
-  printSummary(results, plan, totalMs);
+  printSummary(results, plan, totalMs, opts.slowest);
 
   return results.every((r) => r.status === 'PASS') ? 0 : 1;
 }
