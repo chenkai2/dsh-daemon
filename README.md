@@ -320,8 +320,8 @@ node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drif
    重生成若 `config.json` **缺失或损坏**，先从旧 `watchdog.js` 的常量（`UPDATE_MODE` / `UPDATE_INTERVAL_MS` / …）抢救，
    并记一行 `settings salvaged from existing watchdog (config.json missing|corrupt)`，再落盘（损坏不再静默打回默认）。
    值发生变化时逐条记
-   `[plugin] setting updateMode: download -> restart`（URL 里的 userinfo 会脱敏成 `//***@`）。`config.json`
-   损坏只记一行并退回默认值，绝不从 boot hook 抛出。
+   `[plugin] setting updateMode: download -> restart`（URL 里的 userinfo 会脱敏成 `//***@`）。只有旧
+   `watchdog.js` 也抢救不到时才使用内置默认值；任何情况下都不从 boot hook 抛出。
 5. **stop 标记**：`doInstall()` 不再 `rm .daemon-stopped`；`doUninstall(purge)` 默认 `purge=true`（忘了传参
    也不会“卸载却留着设置”），真正的 `uninstall` 删除它和 `config.json`，`reinstall` 显式传 false。reinstall 后若标记仍在，输出
    `⏸ monitoring stays paused (.daemon-stopped kept) — run dsh_daemon_start to resume`。

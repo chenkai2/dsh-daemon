@@ -395,7 +395,8 @@ reinstall after `dsh_daemon_stop` silently resumed monitoring.
    `settings salvaged from existing watchdog (config.json missing|corrupt)` (a corrupt record no longer silently
    falls back to defaults). A
    changed value logs `[plugin] setting updateMode: download -> restart` with URL userinfo redacted (`//***@`).
-   A corrupt file degrades to defaults with one log line and never throws out of the boot hook.
+   Built-in defaults are used only when the old watchdog yields nothing to salvage, and it never throws out of the
+   boot hook.
 5. **Stop marker** — `doInstall()` no longer removes `.daemon-stopped`; `doUninstall(purge)` deletes it (and
    `config.json`) for a real `uninstall` and now DEFAULTS to purge=true (a forgotten argument must not mean
    "uninstalled but kept everything"), while `reinstall` passes purge=false. After a reinstall the output
