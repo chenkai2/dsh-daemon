@@ -173,6 +173,26 @@ function killSpawned() {
 
     const healed = execFileSync('node', [watchdogJs, '--status'], { encoding: 'utf8' });
     check('F3 自愈后 status 不再报 stale', !/Registration:\s*❌\s*stale/.test(healed));
+
+    // F6 (issue #13, item 2): ProgramArguments[0] is the node binary. A
+    // `brew upgrade node` deletes the Cellar path older installs baked there;
+    // the drift check used to look only at the watchdog path, so launchd was
+    // left pointing at a node that no longer exists.
+    const deadNode = path.join(tmp, 'Cellar', 'node', '0.0.0', 'bin', 'node');
+    fs.writeFileSync(plist,
+      fs.readFileSync(plist, 'utf8')
+        .replace(/(<key>ProgramArguments<\/key>\s*<array>\s*<string>)[^<]*/, '$1' + deadNode),
+      'utf8');
+    check('F6 前提：plist 的 node 路径被改成不存在的路径',
+      fs.readFileSync(plist, 'utf8').indexOf(deadNode) !== -1);
+    process.env.DSH_DAEMON_AUTOREGEN = '1';
+    await plugin.apply(makeCtx([]));                          // boot hook: node-path drift
+    const nodeHealed = await waitFor(
+      () => fs.readFileSync(plist, 'utf8').indexOf(deadNode) === -1, 10000);
+    check('F6 启动自愈把失效的 node 路径换回当前 node', nodeHealed,
+      fs.readFileSync(plist, 'utf8').split('\n').slice(4, 10).join(' | '));
+    check('F6 自愈日志记录 node path gone',
+      (fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '').indexOf('node path gone') !== -1);
     } else {
       console.log('  [skip] F3/F2 注册自愈（仅 macOS：断言对象是 LaunchAgent plist）');
     }
