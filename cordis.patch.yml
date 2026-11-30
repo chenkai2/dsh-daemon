@@ -1,4 +1,4 @@
-# dsh-daemon bundle patch: mount the plugin as a composition row so its seven
+# dsh-daemon bundle patch: mount the plugin as a composition row so its nine
 # dsh_daemon_* tools are available to every agent after the next dsh web start.
 - insert:
     - id: dsh-daemon

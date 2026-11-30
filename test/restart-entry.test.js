@@ -1,0 +1,748 @@
+// issue #11 — browser restart entry (round 4 protocol).
+//
+// After a plugin update DSH says "restart required", but the Web GUI had no
+// restart button. This file pins the delivery WITHOUT ever touching the live
+// daemon:
+//
+//   1. POST /dsh-daemon/restart — auth:'required' + strict same-origin check,
+//      writes a nonce-scoped request + status file, answers 202 first, then
+//      tries the detached fast path. The REQUEST FILE is the correctness
+//      backstop: the watchdog consumes it within one tick even if the spawn is
+//      collateral-killed.
+//   2. GET /dsh-daemon/restart-status?nonce=... — the judgeable outcome.
+//   3. GET /dsh-daemon/ui — self-contained control page; its inline script is
+//      executed here against a fake DOM/fetch, not just string-matched.
+//   4. lib/client.js — a hand-written closure factory (no build chain) that
+//      registers the Settings → General → Updates row and uses the same status
+//      protocol, plus a second confirmation while turns/jobs are running.
+//
+// Runs the plugin IN-PROCESS against a temp HOME/DSH_HOME with a mocked ctx.
+// DSH_DAEMON_TEST_SPAWN_LOG records spawn intent instead of spawning anything;
+// DSH_DAEMON_TEST_FORCE_SHELL exercises the launcher ladder without executing it.
+'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { execFileSync } = require('node:child_process');
+
+const root = path.join(__dirname, '..');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-daemon-restart-'));
+const home = path.join(tmp, 'home');
+const dshHome = path.join(home, '.dsh');
+const daemonDir = path.join(dshHome, 'daemon');
+const watchdogJs = path.join(daemonDir, 'watchdog.js');
+const portFile = path.join(daemonDir, '.daemon-port');
+const webPidFile = path.join(daemonDir, '.dsh-web.pid');
+const requestFile = path.join(daemonDir, '.daemon-restart.request');
+const statusFile = path.join(daemonDir, '.daemon-restart.status');
+const watchdogPidFile = path.join(daemonDir, '.dsh-watchdog.pid');
+const lockFile = path.join(daemonDir, '.daemon-restart.lock');
+const spawnLog = path.join(tmp, 'spawn.log');
+const PORT = 3187;
+
+let failures = 0;
+function check(name, cond, extra) {
+  if (cond) { console.log('  [ok]   ' + name); return; }
+  failures += 1;
+  console.log('  [FAIL] ' + name + (extra === undefined ? '' : '  -> ' + extra));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, ms) {
+  const until = Date.now() + ms;
+  for (;;) { if (fn()) return true; if (Date.now() > until) return false; await sleep(50); }
+}
+
+// ---- minimal ctx mock (same shapes as test/registration-drift.test.js) ------
+function makeCtx(routes, tools, options) {
+  const opts = options || {};
+  const shell = {
+    resolve(request) { return Object.assign({}, request, { workdir: process.cwd(), timeoutMs: request.timeoutMs || 30000 }); },
+    async run(spec) {
+      const command = spec.command;
+      // Launcher ladder probes: let tests decide tool availability without
+      // depending on the host's PATH.
+      const probe = /^command -v ([a-z0-9]+) 2>\/dev\/null$/.exec(command);
+      if (probe) {
+        const tool = probe[1];
+        const key = tool.replace(/[0-9]+$/, '').toUpperCase(); // python3 -> PYTHON
+        const no = process.env['DSH_DAEMON_TEST_NO_' + key] === '1';
+        const yes = process.env['DSH_DAEMON_TEST_HAS_' + key] === '1';
+        if (no) return { exitCode: 1, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
+        if (yes) return { exitCode: 0, stdout: { text: '/usr/bin/' + tool, truncated: false }, stderr: { text: '', truncated: false } };
+      }
+      let stdout = '', stderr = '', exitCode = 0;
+      try {
+        stdout = execFileSync('/bin/bash', ['-c', command], {
+          encoding: 'utf8', timeout: spec.timeoutMs || 30000, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (e) {
+        exitCode = e.status === undefined ? 1 : e.status;
+        stdout = e.stdout ? e.stdout.toString() : '';
+        stderr = e.stderr ? e.stderr.toString() : '';
+        if (exitCode === 0) exitCode = 1;
+      }
+      return { exitCode, stdout: { text: stdout, truncated: false }, stderr: { text: stderr, truncated: false } };
+    },
+  };
+  const fsMock = {
+    async resolve(p) { return { path: p }; },
+    async writeText(target, content) {
+      fs.mkdirSync(path.dirname(target.path), { recursive: true });
+      fs.writeFileSync(target.path, content, 'utf8');
+      return { version: 'v1' };
+    },
+    async readText(target) { return fs.readFileSync(target.path, 'utf8'); },
+    async stat(target) { try { const s = fs.statSync(target.path); return { size: s.size, mtime: s.mtime }; } catch (e) { return undefined; } },
+    async listDir(target) { return fs.readdirSync(target.path).map((n) => ({ name: n })); },
+  };
+  return {
+    shell,
+    fs: fsMock,
+    timer: { timeout: (ms) => sleep(ms), interval(fn, ms) { const id = setInterval(fn, ms); return () => clearInterval(id); } },
+    webServer: {
+      port: 3080,
+      register(route) { routes.set(route.path, route); return () => { routes.delete(route.path); }; },
+    },
+    agents: { list: () => Array.from({ length: opts.agentsRunning || 0 }, () => ({ status: 'running' })) },
+    jobs: { list: () => Array.from({ length: opts.jobsRunning || 0 }, () => ({ status: 'running' })) },
+    sandboxPolicy: { resolve: (r) => ({ mode: (r && r.mode) || 'danger-full-access', workspaceRoot: process.cwd() }) },
+    tools: { register(def) { tools.push(def); return () => {}; } },
+    get(name) { return this[name]; },
+    on() { return () => {}; },
+    effect(fn) { const r = fn(); return typeof r === 'function' ? r : () => {}; },
+    provide() { return () => {}; },
+    timeout: (ms) => sleep(ms),
+  };
+}
+
+function fakeReq(method, headers) {
+  return { method, headers: headers || {}, url: (headers && headers.url) || '/', on() {}, destroy() {} };
+}
+function fakeRes() {
+  let finish = () => {};
+  const done = new Promise((resolve) => { finish = resolve; });
+  return {
+    statusCode: 0, headers: {}, body: '', headersSent: false, done,
+    writeHead(code, headers) { this.statusCode = code; this.headersSent = true; Object.assign(this.headers, headers || {}); },
+    end(body) { this.body = body === undefined ? '' : String(body); finish(this); },
+  };
+}
+async function call(route, req) {
+  // A missing route (a pre-fix implementation) must fail the check readably
+  // instead of crashing the whole file.
+  if (!route || typeof route.handler !== 'function') {
+    const res = fakeRes();
+    res.writeHead(0, {});
+    res.end(JSON.stringify({ ok: false, error: 'route not registered' }));
+    return res.done;
+  }
+  const res = fakeRes();
+  route.handler(req, res);
+  return res.done;
+}
+function markerLines() {
+  try {
+    return fs.readFileSync(spawnLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch (e) { return []; }
+}
+function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent */ } }
+function removeState() {
+  for (const f of [requestFile, statusFile, lockFile]) { try { fs.unlinkSync(f); } catch (e) { /* absent */ } }
+}
+function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; } }
+function recordFor(nonce) { return markerLines().find((r) => r.nonce === nonce) || null; }
+function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms); }
+
+(async () => {
+  try {
+    Object.assign(process.env, {
+      HOME: home, DSH_HOME: dshHome, DSH_DAEMON_NO_SYSTEM: '1',
+      DSH_DAEMON_AUTOREGEN: '0', DSH_DAEMON_CLI_DIR: path.join(tmp, 'bin'),
+      DSH_DAEMON_TEST_SPAWN_LOG: spawnLog,
+      DSH_DAEMON_TEST_RESTART_DELAY_MS: '50',
+    });
+    fs.mkdirSync(home, { recursive: true });
+
+    const routes = new Map();
+    const tools = [];
+    const plugin = require(path.join(root, 'lib', 'index.js'));
+    await plugin.apply(makeCtx(routes, tools, { agentsRunning: 2, jobsRunning: 1 }));
+
+    // ---- source-level assertions: route + protocol contract ---------------
+    const src = fs.readFileSync(path.join(root, 'lib', 'index.js'), 'utf8');
+    const parsed = [];
+    const re = /ws\.register\(\{([\s\S]*?)\n\s*\}\)\)/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const body = m[1];
+      const p = body.match(/path:\s*'([^']+)'/);
+      parsed.push({ path: p ? p[1] : '<unknown>', body });
+    }
+    const registerSites = (src.match(/ws\.register\(/g) || []).length;
+    check('every ws.register(...) site was parsed as a route',
+      parsed.length === registerSites, 'parsed=' + parsed.length + ' sites=' + registerSites);
+    const routeOf = (p) => parsed.find((r) => r.path === p);
+    for (const p of ['/dsh-daemon/restart', '/dsh-daemon/ui', '/dsh-daemon/restart-status']) {
+      check(p + ' is declared with auth: required (never anonymous)',
+        !!routeOf(p) && /auth:\s*'required'/.test(routeOf(p).body) && !/auth:\s*'anonymous'/.test(routeOf(p).body));
+    }
+    check('/dsh-daemon/command keeps its Origin-rejecting CSRF guard',
+      !!routeOf('/dsh-daemon/command') && /req\.headers\.origin/.test(routeOf('/dsh-daemon/command').body)
+      && /writeHead\(403/.test(routeOf('/dsh-daemon/command').body));
+    check('the restart origin rule COMPARES Origin with Host',
+      /parsed\.host\.toLowerCase\(\) === String\(host\)\.trim\(\)\.toLowerCase\(\)/.test(src));
+    check('the fast path is a detached watchdog --restart with --from-request',
+      /CP\.spawn\(process\.execPath, \[p\.watchdogJs, '--restart', '--from-request', '--nonce=' \+ nonce\]/.test(src)
+      && /detached: true/.test(src));
+    check('the launcher ladder has python3, perl and setsid before nohup',
+      /start_new_session=True/.test(src) && /POSIX::setsid\(\); exec @ARGV/.test(src) && /setsid -f /.test(src)
+      && /no python3\/perl\/setsid/.test(src));
+    check('the response delay is 3000ms and the tool delay is 10s',
+      /RESTART_RESPONSE_DELAY_MS = 3000/.test(src) && /RESTART_TOOL_DELAY_MS = 10000/.test(src));
+    check('consume-then-act: the request is claimed before restartBody runs',
+      /claimed = claimRestartRequest\(nonce\)[\s\S]{0,700}await restartBody\(/.test(src));
+    check('the request claim is an atomic rename with a TTL file',
+      /FS\.renameSync\(RESTART_REQUEST, target\)/.test(src) && /RESTART_CONSUME_TTL_MS/.test(src));
+    check('the request TTL is 150s and never shorter than the 120s lock TTL',
+      /RESTART_REQUEST_TTL_MS = 150000/.test(src) && /RESTART_LOCK_TTL_MS = 120000/.test(src));
+    check('the nonce is validated ([A-Za-z0-9_-]{1,64}) before it enters a path',
+      src.indexOf('validRestartNonce') !== -1 && src.indexOf('/^[A-Za-z0-9_-]{1,64}$/') !== -1);
+    check('status writes are atomic on both sides (tmp + rename)',
+      src.indexOf('writeRestartStatusAtomic') !== -1 && src.indexOf('writeRestartStatusFile') !== -1);
+    check('the poll window reuses readPersistedSettings (salvage), not a raw config parse',
+      /async function effectiveStartupGraceMs\(p\)[\s\S]{0,700}readPersistedSettings\(p\)/.test(src)
+      && src.indexOf('settings.startupGraceMs') !== -1);
+    check('status uses the same effective grace as the restart route',
+      src.indexOf('const graceMs = await effectiveStartupGraceMs(p)') !== -1
+      && src.indexOf('await effectiveStartupGraceMs(target.p)') !== -1);
+    check('startWeb clears a request written while monitoring was paused',
+      /async function startWeb\(\)[\s\S]{0,1200}clearRestartRequest\(\)/.test(src));
+    check('the request carries nonce/port/at and the tick validates the port and TTL',
+      /JSON\.stringify\(\{\s*nonce, port, at: Date\.now\(\), source/.test(src)
+      && /req\.port && String\(req\.port\) !== String\(PORT\)/.test(src)
+      && /waited > RESTART_REQUEST_TTL_MS/.test(src));
+    check('restartWeb is the single restart sink (CLI, update waiter and request share it)',
+      /async function restartWeb\(nonce, trigger\)/.test(src) && /acquireRestartLock\(\)/.test(src));
+    check('the lock stores a pid so a killed owner does not park the daemon for the TTL',
+      /String\(process\.pid\)/.test(src) && /restartLockHeld\(\)/.test(src));
+    check('a judgeable result line exists',
+      src.indexOf('[restart] ') !== -1 && src.indexOf('done: healthy') !== -1
+      && src.indexOf('failed: unhealthy') !== -1 && src.indexOf('trigger=') !== -1);
+    check('the status endpoint is read-only and exposes no paths',
+      /phase: String\(st\.phase \|\| 'unknown'\)/.test(src) && !/restart-status[\s\S]{0,400}watchdogLog/.test(src));
+    check('the restart tool tells the model to warn first and waits ~10s',
+      tools.some((t) => t.name === 'dsh_daemon_restart'
+        && /TELL THE USER/i.test(t.description) && /after ~10s/.test(t.description))
+      && /RESTART_TOOL_DELAY_MS = 10000/.test(src));
+
+    // ---- package manifest + client bundle ---------------------------------
+    const pkg = require(path.join(root, 'package.json'));
+    // Deliberately NOT an exact pin: the release was renumbered (0.1.37 -> 0.1.36)
+    // when #13 and #11 were unified into one version, and pinning an exact string
+    // makes every future bump a red test. What matters is that the feature is in a
+    // version at least this new; tag/package.json equality is enforced by publish.yml.
+    const semverGe = (v, min) => {
+      const a = String(v).split('.').map(Number), b = String(min).split('.').map(Number);
+      for (let i = 0; i < 3; i++) {
+        const x = a[i] || 0, y = b[i] || 0;
+        if (x !== y) return x > y;
+      }
+      return true;
+    };
+    check('package version is a semver at least 0.1.36 (no exact pin)',
+      /^\d+\.\d+\.\d+$/.test(String(pkg.version)) && semverGe(pkg.version, '0.1.36'),
+      'found ' + pkg.version);
+    check('manifest declares dsh.client.platform = web', !!(pkg.dsh && pkg.dsh.client && pkg.dsh.client.platform === 'web'));
+    check('exports keep . / ./client / ./lib/* / ./package.json',
+      !!pkg.exports && pkg.exports['.'] === './lib/index.js' && pkg.exports['./client'] === './lib/client.js'
+      && pkg.exports['./lib/*'] === './lib/*' && pkg.exports['./package.json'] === './package.json');
+
+    const { createRequire } = require('node:module');
+    const pkgLink = path.join(tmp, 'resolve', 'node_modules', '@chenkai114', 'dsh-daemon');
+    fs.mkdirSync(path.dirname(pkgLink), { recursive: true });
+    fs.symlinkSync(root, pkgLink, 'dir');
+    const resolver = createRequire(path.join(tmp, 'resolve', 'entry.js'));
+    const resolved = {};
+    try {
+      resolved.root = resolver.resolve('@chenkai114/dsh-daemon');
+      resolved.pkg = resolver.resolve('@chenkai114/dsh-daemon/package.json');
+      resolved.client = resolver.resolve('@chenkai114/dsh-daemon/client');
+      resolved.libIndex = resolver.resolve('@chenkai114/dsh-daemon/lib/index.js');
+      resolved.libClient = resolver.resolve('@chenkai114/dsh-daemon/lib/client.js');
+    } catch (e) { resolved.error = e.message; }
+    check('the five exported paths resolve',
+      resolved.root === path.join(root, 'lib', 'index.js')
+      && resolved.pkg === path.join(root, 'package.json')
+      && resolved.client === path.join(root, 'lib', 'client.js')
+      && resolved.libIndex === path.join(root, 'lib', 'index.js')
+      && resolved.libClient === path.join(root, 'lib', 'client.js'),
+      resolved.error);
+
+    const clientPath = path.join(root, 'lib', 'client.js');
+    const clientSrc = fs.readFileSync(clientPath, 'utf8');
+    try { execFileSync(process.execPath, ['--check', clientPath], { stdio: 'pipe' }); check('lib/client.js passes node --check', true); }
+    catch (e) { check('lib/client.js passes node --check', false, String((e && e.stderr) || e)); }
+    let guardError = null;
+    try { vm.runInNewContext(clientSrc, {}); } catch (e) { guardError = e; }
+    try { vm.runInNewContext(clientSrc, { window: {} }); } catch (e) { guardError = guardError || e; }
+    check('client bundle is a silent no-op without window or __ModuleLoader__', guardError === null, String(guardError && guardError.stack));
+
+    let registration = null;
+    vm.runInNewContext(clientSrc, { window: { __DSH_DAEMON_TEST__: true, __ModuleLoader__: { load(r) { registration = r; } } } });
+    const required = [];
+    const fakeReact = { createElement() { return { type: 'div' }; }, useState(v) { return [v, () => {}]; } };
+    const clientExports = registration && registration.factory((name) => {
+      required.push(name);
+      if (name === 'react') return fakeReact;
+      throw new Error('unexpected require: ' + name);
+    });
+    check('client bundle registers the package id and requires only react',
+      !!registration && registration.id === '@chenkai114/dsh-daemon' && required.every((n) => n === 'react'));
+    let prodRegistration = null;
+    vm.runInNewContext(clientSrc, { window: { __ModuleLoader__: { load(r) { prodRegistration = r; } } } });
+    const prodExports = prodRegistration && prodRegistration.factory((name) => { if (name === 'react') return fakeReact; throw new Error(name); });
+    check('the published client bundle exposes no __test surface',
+      !!prodExports && prodExports.__test === undefined && typeof prodExports.apply === 'function');
+
+    function makeClientCtx() {
+      const rows = []; const effects = []; let slotName = null;
+      return {
+        rows, effects,
+        slotName: () => slotName,
+        ctx: {
+          effect(fn) { const disposal = fn(); effects.push(disposal); return () => { if (typeof disposal === 'function') disposal(); }; },
+          slots: {
+            inject(name, factory) { slotName = name; return factory(); },
+            register(options, component) {
+              if (rows.some((row) => row.options.id === options.id)) throw new Error('duplicate slot registration for ' + options.id);
+              const row = { options, component }; rows.push(row);
+              return () => { const at = rows.indexOf(row); if (at >= 0) rows.splice(at, 1); };
+            },
+          },
+        },
+      };
+    }
+    const cc = makeClientCtx();
+    try { clientExports.apply(cc.ctx); } catch (e) { /* asserted below */ }
+    check('client row mounts in settings.general.group.updates.item through ctx.effect',
+      cc.slotName() === 'settings.general.group.updates.item' && cc.rows.length === 1 && cc.effects.length === 1,
+      'slot=' + cc.slotName() + ' rows=' + cc.rows.length + ' effects=' + cc.effects.length);
+    let hotError = null;
+    try { cc.effects[0](); clientExports.apply(cc.ctx); } catch (e) { hotError = e; }
+    check('client apply survives a hot update (old row released, new one registers)',
+      hotError === null && cc.rows.length === 1 && cc.effects.length === 2, String(hotError));
+
+    // ---- client behaviour: busy prompts, status-driven outcome ------------
+    const t = clientExports.__test || {};
+    check('busyCount sums running turns and jobs',
+      typeof t.busyCount === 'function' && t.busyCount({ agentsRunning: 2, jobsRunning: 1 }) === 3);
+    check('a busy machine gets a SECOND confirmation naming the count',
+      typeof t.restartConfirmMessages === 'function'
+      && t.restartConfirmMessages(0).length === 1
+      && t.restartConfirmMessages(3).length === 2
+      && t.restartConfirmMessages(3)[1].indexOf('3 个') !== -1);
+    check('the outcome plan only reloads on healthy',
+      typeof t.restartOutcomePlan === 'function'
+      && t.restartOutcomePlan('healthy').reload === true
+      && t.restartOutcomePlan('failed').reload === false
+      && t.restartOutcomePlan('requested') === null);
+    check('the fallback poll window is at least 8 minutes (server sends the real one)',
+      typeof t.DEFAULT_POLL_TIMEOUT_MS === 'number' && t.DEFAULT_POLL_TIMEOUT_MS >= 8 * 60 * 1000);
+
+    async function runStatusWatch(phases, opts) {
+      const o = opts || {};
+      let at = 0; let i = 0; const queue = []; const done = []; const updates = [];
+      t.watchRestart({ nonce: 'n1', started: 0, timeoutMs: o.timeoutMs || 600000 }, {
+        now: () => at,
+        setTimeout: (fn) => { queue.push(fn); },
+        fetch: () => Promise.resolve({
+          json: () => {
+            const phase = phases[Math.min(i, phases.length - 1)];
+            i += 1;
+            return Promise.resolve({ ok: true, phase });
+          },
+        }),
+        onUpdate: (body) => updates.push(body.phase),
+        onDone: (outcome) => done.push(outcome),
+      });
+      // Bounded: a broken implementation that never reaches a terminal phase must
+      // produce a readable failure, not an infinite queue (and JSON.stringify
+      // must never receive the whole update history).
+      let error = null;
+      try {
+        for (let step = 0; step < 500 && queue.length > 0 && done.length === 0; step++) {
+          const tick = queue.shift(); at += 1000; tick();
+          for (let k = 0; k < 10; k++) await Promise.resolve();
+        }
+      } catch (e) { error = String((e && e.message) || e); }
+      return { done, updates, at, error };
+    }
+    const healthyRun = await runStatusWatch(['requested', 'consumed', 'healthy']);
+    check('status flow: requested -> consumed -> healthy ends in healthy',
+      !healthyRun.error && healthyRun.done.length === 1 && healthyRun.done[0] === 'healthy',
+      JSON.stringify({ done: healthyRun.done.slice(0, 3), updates: healthyRun.updates.slice(0, 5), at: healthyRun.at, error: healthyRun.error }));
+    const failedRun = await runStatusWatch(['failed']);
+    check('status flow: failed ends in failed (no reload)', !failedRun.error && failedRun.done[0] === 'failed',
+      JSON.stringify({ done: failedRun.done.slice(0, 3), error: failedRun.error }));
+    const timeoutRun = await runStatusWatch(['requested'], { timeoutMs: 2500 });
+    check('status flow: a stuck request times out instead of guessing',
+      !timeoutRun.error && timeoutRun.done[0] === 'timeout',
+      JSON.stringify({ done: timeoutRun.done.slice(0, 3), at: timeoutRun.at, error: timeoutRun.error }));
+
+    check('the outcome plan reports skipped (fresh generation) without reloading',
+      (function () {
+        const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('skipped') : null;
+        return !!plan && plan.reload === false && plan.detail.indexOf('15 秒') !== -1;
+      })());
+    check('the outcome plan treats a superseded request as terminal, not success',
+      (function () {
+        const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('superseded') : null;
+        return !!plan && plan.reload === false && plan.detail.indexOf('接管') !== -1;
+      })());
+    async function runSupersededWatch() {
+      let at = 0; const queue = []; const done = [];
+      t.watchRestart({ nonce: 'old', started: 0, timeoutMs: 600000 }, {
+        now: () => at,
+        setTimeout: (fn) => { queue.push(fn); },
+        fetch: () => Promise.resolve({ status: 409, json: () => Promise.resolve({ ok: false, phase: 'mismatch' }) }),
+        onUpdate: () => {},
+        onDone: (o) => done.push(o),
+      });
+      const first = queue.shift(); at += 1000; first();
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+      return { done, queued: queue.length };
+    }
+    const supersededWatch = await runSupersededWatch();
+    check('status flow: a 409 nonce mismatch is terminal (superseded), not a retry loop',
+      supersededWatch.done.length === 1 && supersededWatch.done[0] === 'superseded' && supersededWatch.queued === 0,
+      JSON.stringify(supersededWatch));
+
+    // ---- control-page inline script: extracted and driven for real --------
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.writeFileSync(watchdogJs, '// fake generated watchdog (never executed by this test)\nconst RESTART_REQUEST = "x";\n', 'utf8');
+    fs.writeFileSync(portFile, String(PORT), 'utf8');
+    fs.writeFileSync(webPidFile, '4242', 'utf8');
+    fs.writeFileSync(watchdogPidFile, String(process.pid), 'utf8');
+    const uiRes = await call(routes.get('/dsh-daemon/ui'), fakeReq('GET', { host: '127.0.0.1:' + PORT }));
+    check('control page -> 200 HTML with CSP/frame protections',
+      uiRes.statusCode === 200 && /text\/html/.test(String(uiRes.headers['content-type']))
+      && uiRes.headers['x-frame-options'] === 'DENY'
+      && String(uiRes.headers['content-security-policy']).indexOf("frame-ancestors 'none'") !== -1);
+    check('control page has no hardcoded 127.0.0.1 and derives its entry from location',
+      uiRes.body.indexOf('http://127.0.0.1') === -1 && uiRes.body.indexOf('location.origin + "/dsh-daemon/ui"') !== -1);
+    fs.writeFileSync(portFile, '<img src=x onerror=alert(1)>', 'utf8');
+    const escapedUi = await call(routes.get('/dsh-daemon/ui'), fakeReq('GET', { host: '127.0.0.1:' + PORT }));
+    check('control page HTML-escapes interpolated values (malicious port)',
+      escapedUi.body.indexOf('<img src=x') === -1 && escapedUi.body.indexOf('&lt;img src=x') !== -1);
+    fs.writeFileSync(portFile, String(PORT), 'utf8');
+    const pageScript = (uiRes.body.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || '';
+
+    function makeElement() {
+      return { textContent: '', disabled: false, listeners: {}, addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); } };
+    }
+    async function runPage(pageOpts) {
+      const elements = { go: makeElement(), msg: makeElement(), entry: makeElement() };
+      if (!pageScript) {
+        return { elements, reloads: 0, confirmations: [], calls: [], msg: '', error: 'page script missing' };
+      }
+      const timers = []; const confirmations = []; const calls = [];
+      let reloads = 0; let clock = 0; let statusIndex = 0; let confirmIndex = 0;
+      const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+      const sandbox = {
+        document: { getElementById: (id) => elements[id] },
+        window: { location: { origin: 'http://127.0.0.1:' + PORT } },
+        location: { origin: 'http://127.0.0.1:' + PORT, reload() { reloads += 1; } },
+        confirm: (msg) => { confirmations.push(msg); const v = pageOpts.confirms[confirmIndex++]; return v === undefined ? true : v; },
+        fetch: (url, options) => {
+          calls.push({ url, options });
+          if (url.indexOf('/dsh-daemon/activity') === 0) return Promise.resolve({ json: () => Promise.resolve(pageOpts.activity) });
+          if (url.indexOf('/dsh-daemon/restart') === 0 && options && options.method === 'POST') {
+            return Promise.resolve({ ok: true, status: 202, json: () => Promise.resolve(pageOpts.post) });
+          }
+          if (url.indexOf('/dsh-daemon/restart-status') === 0) {
+            if (pageOpts.status409) {
+              return Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ ok: false, phase: 'mismatch' }) });
+            }
+            const phase = pageOpts.phases[Math.min(statusIndex, pageOpts.phases.length - 1)];
+            statusIndex += 1;
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, phase }) });
+          }
+          return Promise.reject(new Error('unexpected fetch ' + url));
+        },
+        setTimeout: (fn, ms) => { timers.push({ at: clock + (ms || 0), fn }); return timers.length; },
+        Date: { now: () => clock },
+        encodeURIComponent,
+      };
+      vm.runInNewContext(pageScript, sandbox);
+      elements.go.listeners.click[0]();
+      await flush();
+      for (let step = 0; step < 200; step++) {
+        if (reloads > 0) break;
+        if (timers.length === 0) { await flush(); if (timers.length === 0) break; }
+        timers.sort((a, b) => a.at - b.at);
+        const next = timers.shift();
+        clock = Math.max(clock, next.at);
+        next.fn();
+        await flush();
+      }
+      return { elements, reloads, confirmations, calls, msg: elements.msg.textContent };
+    }
+    const happyPage = await runPage({
+      activity: { agentsRunning: 1, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-nonce', pollTimeoutMs: 600000 },
+      phases: ['requested', 'consumed', 'healthy'], confirms: [true, true],
+    });
+    check('page: busy machine asks twice, then reloads on the nonce healthy phase',
+      !happyPage.error && happyPage.confirmations.length === 2 && happyPage.confirmations[1].indexOf('1 个') !== -1
+      && happyPage.reloads === 1 && happyPage.elements.msg.textContent.indexOf('重启完成') !== -1,
+      JSON.stringify({ confirms: happyPage.confirmations, reloads: happyPage.reloads, msg: happyPage.elements.msg.textContent }));
+    check('page polls the nonce-scoped status endpoint',
+      happyPage.calls.some((c) => c.url.indexOf('/dsh-daemon/restart-status?nonce=page-nonce') === 0));
+    const failedPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-fail', pollTimeoutMs: 600000 },
+      phases: ['failed'], confirms: [true],
+    });
+    check('page: a failed phase reports failure and does not reload',
+      !failedPage.error && failedPage.reloads === 0 && failedPage.msg.indexOf('重启失败') !== -1, failedPage.msg || failedPage.error);
+    const timeoutPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-timeout', pollTimeoutMs: 1500 },
+      phases: ['consumed'], confirms: [true],
+    });
+    check('page: a stuck request times out and points at dsh-daemon logs, no reload',
+      !timeoutPage.error && timeoutPage.reloads === 0 && timeoutPage.msg.indexOf('超时') !== -1 && timeoutPage.msg.indexOf('dsh-daemon logs') !== -1,
+      timeoutPage.msg || timeoutPage.error);
+    const skippedPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-skipped', pollTimeoutMs: 600000 },
+      phases: ['skipped'], confirms: [true],
+    });
+    check('page: a skipped (fresh generation) phase says nothing was restarted and does not reload',
+      !skippedPage.error && skippedPage.reloads === 0 && skippedPage.msg.indexOf('15 秒') !== -1,
+      skippedPage.msg || skippedPage.error);
+    const supersededPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-superseded', pollTimeoutMs: 600000 },
+      phases: ['requested'], confirms: [true], status409: true,
+    });
+    check('page: a 409 nonce mismatch is terminal and says another restart took over',
+      !supersededPage.error && supersededPage.reloads === 0 && supersededPage.msg.indexOf('接管') !== -1, supersededPage.msg || supersededPage.error);
+    const degradedPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-degraded', pollTimeoutMs: 1500, fallback: false },
+      phases: ['requested'], confirms: [true],
+    });
+    check('page: a pre-protocol watchdog times out with a dsh_daemon_reinstall hint',
+      !degradedPage.error && degradedPage.reloads === 0 && degradedPage.msg.indexOf('dsh_daemon_reinstall') !== -1, degradedPage.msg || degradedPage.error);
+    const cancelledPage = await runPage({
+      activity: { agentsRunning: 4, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-cancel', pollTimeoutMs: 600000 },
+      phases: ['healthy'], confirms: [true, false],
+    });
+    check('page: declining the second (busy) confirmation sends no restart request',
+      !cancelledPage.error && cancelledPage.reloads === 0 && !cancelledPage.calls.some((c) => c.options && c.options.method === 'POST'),
+      JSON.stringify(cancelledPage.calls.map((c) => c.url)));
+
+    // ---- route behaviour --------------------------------------------------
+    removeState();
+    clearMarker();
+    let res = await call(routes.get('/dsh-daemon/restart'),
+      fakeReq('POST', { host: '127.0.0.1:' + PORT, origin: 'http://127.0.0.1:' + PORT }));
+    let body = JSON.parse(res.body || '{}');
+    check('same-origin POST -> 202 "requested" with a nonce', res.statusCode === 202 && body.requested === true
+      && typeof body.nonce === 'string' && body.nonce.length > 0, res.body);
+    check('202 reports busy counters and the grace-derived poll window',
+      body.busy && body.busy.agentsRunning === 2 && body.busy.jobsRunning === 1
+      && body.pollTimeoutMs >= 8 * 60 * 1000, JSON.stringify(body.busy));
+    const armed = readJson(requestFile);
+    const st0 = readJson(statusFile);
+    check('the request file is armed with nonce/port/source',
+      !!armed && armed.nonce === body.nonce && String(armed.port) === String(PORT) && armed.source === 'web',
+      JSON.stringify(armed));
+    check('the status file starts as requested with the same nonce',
+      !!st0 && st0.nonce === body.nonce && st0.phase === 'requested', JSON.stringify(st0));
+    check('the fast path is attempted and recorded', await waitForRecord(body.nonce, 5000));
+    const spawnRec = recordFor(body.nonce) || {};
+    check('spawn argv carries --from-request and the nonce',
+      spawnRec.mode === 'native' && Array.isArray(spawnRec.argv)
+      && spawnRec.argv.indexOf('--restart') !== -1 && spawnRec.argv.indexOf('--from-request') !== -1
+      && spawnRec.argv.some((a) => a === '--nonce=' + body.nonce), JSON.stringify(spawnRec));
+    const spawnRecorded = await waitFor(() => {
+      const s = readJson(statusFile);
+      return !!s && s.nonce === body.nonce && !!s.spawn;
+    }, 3000);
+    check('the spawn result is recorded in the status file',
+      spawnRecorded && ((readJson(statusFile) || {}).spawn || {}).ok === true,
+      JSON.stringify(readJson(statusFile)));
+
+    check('one nonce is shared by status/request/spawn-argv/status-update',
+      (st0 || {}).nonce === body.nonce && (armed || {}).nonce === body.nonce
+      && spawnRec.argv.some((a) => a === '--nonce=' + body.nonce)
+      && (readJson(statusFile) || {}).nonce === body.nonce,
+      JSON.stringify({ status: (st0 || {}).nonce, request: (armed || {}).nonce, argv: spawnRec.argv, updated: (readJson(statusFile) || {}).nonce }));
+
+    const statusGet = await call(routes.get('/dsh-daemon/restart-status'),
+      fakeReq('GET', { host: '127.0.0.1:' + PORT, url: '/dsh-daemon/restart-status?nonce=' + encodeURIComponent(body.nonce) }));
+    const statusBody = JSON.parse(statusGet.body || '{}');
+    check('GET restart-status returns this nonce phase', statusGet.statusCode === 200
+      && statusBody.nonce === body.nonce && statusBody.phase === 'requested', statusGet.body);
+    const statusWrong = await call(routes.get('/dsh-daemon/restart-status'),
+      fakeReq('GET', { host: '127.0.0.1:' + PORT, url: '/dsh-daemon/restart-status?nonce=someone-else' }));
+    check('a wrong nonce does not leak another restart status', statusWrong.statusCode === 409);
+
+    clearMarker();
+    res = await call(routes.get('/dsh-daemon/restart'),
+      fakeReq('POST', { host: '127.0.0.1:' + PORT, origin: 'https://evil.example' }));
+    check('cross-site Origin -> 403 and no new request file',
+      res.statusCode === 403 && ((readJson(requestFile) || {}).nonce === body.nonce));
+
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('GET', { host: '127.0.0.1:' + PORT }));
+    check('GET on the restart route -> 405', res.statusCode === 405);
+
+    // ---- lock freshness precheck (item 4) --------------------------------
+    removeState();
+    clearMarker();
+    const busyLock = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('202 before lock tests', busyLock.statusCode === 202);
+    await waitForRecord(JSON.parse(busyLock.body).nonce, 3000);
+    removeState();
+    clearMarker();
+    fs.writeFileSync(lockFile, String(Date.now()) + ':' + String(process.pid), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a fresh live lock -> 409 "in progress"', res.statusCode === 409 && /in progress/.test(String(body.error)), res.body);
+    check('a fresh lock writes NO request file', !fs.existsSync(requestFile));
+    await sleep(200);
+    check('a fresh lock spawns nothing', markerLines().length === 0);
+
+    fs.writeFileSync(lockFile, String(Date.now() - 200000) + ':' + String(process.pid), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('a stale lock (>120s) is allowed through', res.statusCode === 202, res.body);
+    await waitForRecord(JSON.parse(res.body).nonce, 3000);
+
+    // ---- the poll window derives from the CONFIGURED startup grace --------
+    removeState(); clearMarker();
+    process.env.DSH_DAEMON_STARTUP_GRACE = '12m';
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a 12m startup grace yields a poll window >= grace + 2m (not a hardcoded 8m)',
+      res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000 + 2 * 60 * 1000,
+      String(body.pollTimeoutMs));
+    delete process.env.DSH_DAEMON_STARTUP_GRACE;
+    await waitForRecord(body.nonce, 3000);
+
+    // ---- pre-protocol watchdog: no fallback, but do not block the fast path --
+    removeState(); clearMarker();
+    fs.writeFileSync(watchdogJs, '// old generated watchdog without the request protocol\n', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('an old watchdog yields 202 with fallback:false and a reinstall hint',
+      res.statusCode === 202 && body.fallback === false && /dsh_daemon_reinstall/.test(String(body.message)),
+      res.body);
+    check('the degradation is written to the watchdog log',
+      await waitFor(() => { try { return fs.readFileSync(path.join(daemonDir, 'logs', 'watchdog.log'), 'utf8').indexOf('DEGRADED') !== -1; } catch (e) { return false; } }, 3000));
+    await waitForRecord(body.nonce, 3000);
+    fs.writeFileSync(watchdogJs, '// fake generated watchdog\nconst RESTART_REQUEST = "x";\n', 'utf8');
+
+    // ---- grace may live ONLY in config.json (after #15) ------------------
+    removeState(); clearMarker();
+    delete process.env.DSH_DAEMON_STARTUP_GRACE;
+    fs.writeFileSync(path.join(daemonDir, 'config.json'), JSON.stringify({ settings: { startupGraceMs: 600000 } }), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a config.json-only 10m grace yields a poll window >= 12m',
+      res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000, String(body.pollTimeoutMs));
+    fs.unlinkSync(path.join(daemonDir, 'config.json'));
+    await waitForRecord(body.nonce, 3000);
+
+    // ---- corrupt config.json: salvage the real grace from the old watchdog --
+    removeState(); clearMarker();
+    delete process.env.DSH_DAEMON_STARTUP_GRACE;
+    fs.writeFileSync(path.join(daemonDir, 'config.json'), '{ this is not json', 'utf8');
+    fs.writeFileSync(watchdogJs, '// old generated watchdog\nconst STARTUP_GRACE_MS = 600000;\nconst RESTART_REQUEST = "x";\n', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a corrupt config.json salvages the 10m grace from watchdog.js (>= 12m poll)',
+      res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000, String(body.pollTimeoutMs));
+    fs.unlinkSync(path.join(daemonDir, 'config.json'));
+    fs.writeFileSync(watchdogJs, '// fake generated watchdog\nconst RESTART_REQUEST = "x";\n', 'utf8');
+    await waitForRecord(body.nonce, 3000);
+
+    // ---- not installed / paused ------------------------------------------
+    removeState(); clearMarker();
+    fs.unlinkSync(watchdogJs);
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('not installed -> 409 + dsh_daemon_install and no request file',
+      res.statusCode === 409 && JSON.parse(res.body).action === 'dsh_daemon_install' && !fs.existsSync(requestFile));
+    fs.writeFileSync(watchdogJs, '// fake generated watchdog\nconst RESTART_REQUEST = "x";\n', 'utf8');
+    fs.writeFileSync(path.join(daemonDir, '.daemon-stopped'), 'stopped', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('paused monitoring -> 409 + dsh_daemon_start',
+      res.statusCode === 409 && JSON.parse(res.body).action === 'dsh_daemon_start');
+    fs.unlinkSync(path.join(daemonDir, '.daemon-stopped'));
+
+    // ---- watchdog process liveness (installed != running) ----------------
+    removeState(); clearMarker();
+    fs.writeFileSync(watchdogPidFile, '999999', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a dead watchdog -> 409 + dsh_daemon_start (no 202, no 8-minute wait)',
+      res.statusCode === 409 && body.action === 'dsh_daemon_start' && /watchdog/.test(String(body.error))
+      && !fs.existsSync(requestFile), res.body);
+    fs.writeFileSync(watchdogPidFile, '', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('a missing watchdog pid is treated the same way', res.statusCode === 409 && !fs.existsSync(requestFile));
+    fs.writeFileSync(watchdogPidFile, String(process.pid), 'utf8');
+
+    // ---- launcher ladder (item 3) ----------------------------------------
+    // Record one REAL native fast path first, then keep appending the ladder
+    // cases (do NOT clear the marker): the final assertion must cover both.
+    removeState(); clearMarker();
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    await waitForRecord(body.nonce, 3000);
+    const nativeRec = recordFor(body.nonce) || {};
+    check('native fast path is recorded before the ladder',
+      nativeRec.mode === 'native' && Array.isArray(nativeRec.argv) && nativeRec.argv.indexOf('--from-request') !== -1,
+      JSON.stringify(nativeRec));
+
+    // Each case: a clean slate, forced shell, scripted tool availability.
+    async function runLadder(env, expect) {
+      removeState();
+      Object.assign(process.env, { DSH_DAEMON_TEST_FORCE_SHELL: '1', DSH_DAEMON_TEST_HAS_PYTHON: '1', DSH_DAEMON_TEST_HAS_PERL: '1', DSH_DAEMON_TEST_HAS_SETSID: '1' }, env);
+
+      res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+      const nonce = res.statusCode === 202 ? JSON.parse(res.body).nonce : '';
+      const ok = res.statusCode === 202 && await waitForRecord(nonce, 3000);
+      const rec = recordFor(nonce) || {};
+      check('ladder selects ' + expect.launcher + ' when python/perl/setsid=' + JSON.stringify(env),
+        ok && rec.mode === 'shell' && rec.launcher === expect.launcher
+        && (expect.fragment ? rec.command.indexOf(expect.fragment) !== -1 : true)
+        && (expect.warned === undefined || rec.warned === expect.warned),
+        JSON.stringify(rec));
+      for (const k of ['DSH_DAEMON_TEST_HAS_PYTHON', 'DSH_DAEMON_TEST_HAS_PERL', 'DSH_DAEMON_TEST_HAS_SETSID', 'DSH_DAEMON_TEST_NO_PYTHON', 'DSH_DAEMON_TEST_NO_PERL', 'DSH_DAEMON_TEST_NO_SETSID']) delete process.env[k];
+    }
+    await runLadder({}, { launcher: 'python3', fragment: 'start_new_session=True' });
+    await runLadder({ DSH_DAEMON_TEST_NO_PYTHON: '1' }, { launcher: 'perl', fragment: 'POSIX::setsid()' });
+    await runLadder({ DSH_DAEMON_TEST_NO_PYTHON: '1', DSH_DAEMON_TEST_NO_PERL: '1' }, { launcher: 'setsid', fragment: 'setsid -f' });
+    await runLadder({ DSH_DAEMON_TEST_NO_PYTHON: '1', DSH_DAEMON_TEST_NO_PERL: '1', DSH_DAEMON_TEST_NO_SETSID: '1' },
+      { launcher: 'nohup', fragment: 'nohup', warned: true });
+    delete process.env.DSH_DAEMON_TEST_FORCE_SHELL;
+
+    const records = markerLines();
+    check('the spawn log proves BOTH paths: native fast path + every launcher level',
+      records.length >= 5
+      && records.some((r) => r.mode === 'native' && Array.isArray(r.argv) && r.argv.indexOf('--from-request') !== -1)
+      && ['python3', 'perl', 'setsid', 'nohup'].every((l) => records.some((r) => r.mode === 'shell' && r.launcher === l))
+      && records.every((r) => r.mode === 'native' || r.mode === 'shell'),
+      JSON.stringify(records.map((r) => r.mode + ':' + (r.launcher || 'native'))));
+  } finally {
+    try { execFileSync('/bin/bash', ['-c', 'rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }
+  }
+
+  console.log('');
+  if (failures > 0) { console.error('restart-entry tests FAILED (' + failures + ')'); process.exit(1); }
+  console.log('restart-entry tests passed (request/status protocol, launcher ladder, control page, client row)');
+})().catch((e) => { console.error('restart-entry tests crashed: ' + (e && e.stack || e)); process.exit(1); });

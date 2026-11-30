@@ -1,7 +1,7 @@
 'use strict';
 
 // test/lib/port.js — allocate a TCP port that is free *on this machine*,
-// preferring the one the test used to hard-code.
+// preferring the one a test used to hard-code.
 //
 // WHY THIS EXISTS
 // ===============
@@ -12,11 +12,34 @@
 // team needed an external global lock to serialise suite runs; with allocation
 // in place the lock is only about CPU contention, not correctness.
 //
-// WHAT IT DOES *NOT* DO
+// WHY A LOCK FILE IS NECESSARY (measured, not theoretical)
+// ======================================================
+// bind -> read the port back -> close -> hand it to a child is the only
+// sequence that works (the child must bind it itself), but that sequence has a
+// cross-process race: two test processes asking for the same preferred port can
+// BOTH bind it in turn and both walk away with 3191, because the first one has
+// already closed its socket before the second one tries. This was reproduced
+// with two concurrent copies of restart-request (both used 3191 and corrupted
+// each other). Therefore every handed-out port is claimed with an exclusive
+// lock file BEFORE it is returned:
+//
+//   * lock path: <os.tmpdir()>/dsh-daemon-test-port-<port>.lock
+//   * content:   the owning OS pid
+//   * create:    fs.writeFileSync(..., { flag: 'wx' }) — only one process wins
+//   * stale:     if the pid in the lock is dead, the next caller unlinks it and
+//                retries; a SIGKILLed test therefore cannot poison the port
+//   * release:   normal process exit unlinks the locks it owns; a hard kill
+//                leaves them for the dead-owner recovery above
+//
+// With the lock: the same preferred port goes to exactly one process. The
+// ephemeral path is also lock-protected across processes, and `handedOut`
+// de-duplicates within one process (a test may legitimately ask twice).
+//
+// WHAT THIS DOES *NOT* DO
 // =====================
-// This is allocation, not isolation: it never hands the same port to two callers
-// in one process, and it avoids a port that something is listening on right now.
-// It cannot stop an unrelated process from grabbing the port a millisecond later.
+// This is allocation, not isolation. It cannot stop an unrelated process from
+// binding the port a millisecond after the lock-holder verifies it, and it does
+// not kill anything: tests must only signal pids they spawned or recorded.
 //
 // WHY THE PORT IS NOT HELD OPEN UNTIL THE CHILD BINDS
 // ==================================================
@@ -25,32 +48,12 @@
 // would let two listeners coexist, which is the opposite of what a test wants,
 // and SO_REUSEADDR does not allow a second listener on a live port on macOS at
 // all. So the strongest available sequence is bind -> read the real port ->
-// close -> hand over:
-//
-//   * for the ephemeral case we ask the kernel for port 0 and read back
-//     `server.address().port`, so the port provably was free a microsecond ago
-//     (never "probe a guessed number, then hope");
-//   * every port already handed out by this process is remembered, so two
-//     pickPort() calls in one test cannot return the same value;
-//   * the remaining race window is exactly close() -> the child's bind(): one
-//     fork+exec of the test's own child (~1-2ms locally, single-digit ms on a
-//     loaded machine). It cannot be closed from here; the alternative (holding
-//     the listener) makes the child fail 100% of the time, which is worse.
-//
-// USING IT
-// ========
-// Every caller has an async entry point already, so resolution happens there:
-//
-//   let PORT = 0;                       // set at the top of the test's main()
-//   ...
-//   PORT = await pickPort(3094);
-//
-// A synchronous `pickPortSync` was deliberately NOT provided: Node cannot bind a
-// socket synchronously, and a "sync" wrapper would have to guess a port number
-// from `lsof` output — i.e. re-introduce the probe-then-guess race this file is
-// about.
+// close -> hand over, now made cross-process exclusive by the lock above.
 
+const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
 
 const HOST = '127.0.0.1';
 const EPHEMERAL_ATTEMPTS = 20;
@@ -58,6 +61,68 @@ const EPHEMERAL_ATTEMPTS = 20;
 // Ports this process has handed out. A test can legitimately call pickPort()
 // more than once (e.g. one port for the daemon, one for a fake web server).
 const handedOut = new Set();
+// Lock files this process owns; removed on normal exit.
+const claimedLocks = new Set();
+let exitHookInstalled = false;
+
+function trace(kind, port) {
+  if (process.env.DSH_TEST_PORT_TRACE === '1') {
+    console.log('[test-port] pid=' + process.pid + ' port=' + port + ' kind=' + kind);
+  }
+}
+
+function lockPath(port) {
+  return path.join(os.tmpdir(), 'dsh-daemon-test-port-' + port + '.lock');
+}
+
+function pidAlive(pid) {
+  if (!(pid > 0)) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
+}
+
+function readLockOwner(lock) {
+  try { return Number(fs.readFileSync(lock, 'utf8').trim()) || 0; } catch (e) { return 0; }
+}
+
+function releaseClaim(lock) {
+  try {
+    if (readLockOwner(lock) === process.pid) fs.unlinkSync(lock);
+  } catch (e) { /* already gone */ }
+  claimedLocks.delete(lock);
+}
+
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.on('exit', () => {
+    for (const lock of Array.from(claimedLocks)) releaseClaim(lock);
+  });
+}
+
+// Exclusive per-port claim. Returns the lock path, or null when another LIVE
+// process owns this port. A dead owner is recovered immediately.
+function claimPort(port) {
+  const lock = lockPath(port);
+  const write = () => fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+  try {
+    write();
+    installExitHook();
+    claimedLocks.add(lock);
+    return lock;
+  } catch (e) {
+    if (!e || e.code !== 'EEXIST') return null;
+    const owner = readLockOwner(lock);
+    if (pidAlive(owner)) return null;
+    // Dead owner (SIGKILLed test): reclaim, then compete normally.
+    try { fs.unlinkSync(lock); } catch (e2) { /* raced */ }
+    try {
+      write();
+      installExitHook();
+      claimedLocks.add(lock);
+      return lock;
+    } catch (e3) { return null; }
+  }
+}
 
 // Bind `port` (0 = let the kernel choose), read the real port back, close.
 // Resolves null when the port is taken, so callers can retry instead of racing.
@@ -82,29 +147,48 @@ function bindThenRelease(port) {
   });
 }
 
-// Resolve a port for a test. `preferred` is used when it is free, which keeps
-// the old numbers in logs/debugging; otherwise an ephemeral port is returned.
+async function claimAndVerify(port, kind) {
+  // Claim first, then verify: another lock-aware process cannot take it, and a
+  // non-cooperating listener makes the bind fail (release + retry elsewhere).
+  const lock = claimPort(port);
+  if (!lock) return null;
+  try {
+    const got = await bindThenRelease(port);
+    if (got === port) return port;
+  } catch (e) { /* fall through to release */ }
+  releaseClaim(lock);
+  return null;
+}
+
+// Resolve a port for a test. `preferred` is used when it is free and unclaimed,
+// which keeps the old numbers in logs/debugging; otherwise an ephemeral port is
+// returned. Both paths are claimed across processes.
 async function pickPort(preferred) {
   if (Number.isInteger(preferred) && preferred > 0 && !handedOut.has(preferred)) {
-    const got = await bindThenRelease(preferred);
+    const got = await claimAndVerify(preferred, 'preferred');
     if (got === preferred) {
       handedOut.add(preferred);
+      trace('preferred', preferred);
       return preferred;
     }
   }
   for (let i = 0; i < EPHEMERAL_ATTEMPTS; i += 1) {
-    const got = await bindThenRelease(0);
-    if (got && got > 0 && !handedOut.has(got)) {
-      handedOut.add(got);
-      return got;
+    const provisional = await bindThenRelease(0);
+    if (!provisional || provisional <= 0 || handedOut.has(provisional)) continue;
+    const got = await claimAndVerify(provisional, 'ephemeral');
+    if (got === provisional) {
+      handedOut.add(provisional);
+      trace('ephemeral', provisional);
+      return provisional;
     }
   }
   throw new Error('test/lib/port.js: no free port after ' + EPHEMERAL_ATTEMPTS + ' attempts');
 }
 
-// Test-only escape hatch: forget what was handed out (a single test process
-// normally never needs this; runner-self / fixtures may).
+// Test-only escape hatch: forget what was handed out and release owned locks
+// (a single test process normally never needs this; runner-self / fixtures may).
 function resetPickedPorts() {
+  for (const lock of Array.from(claimedLocks)) releaseClaim(lock);
   handedOut.clear();
 }
 
