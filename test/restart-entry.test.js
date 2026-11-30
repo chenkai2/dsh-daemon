@@ -234,7 +234,21 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
 
     // ---- package manifest + client bundle ---------------------------------
     const pkg = require(path.join(root, 'package.json'));
-    check('package version is 0.1.37', pkg.version === '0.1.37');
+    // Deliberately NOT an exact pin: the release was renumbered (0.1.37 -> 0.1.36)
+    // when #13 and #11 were unified into one version, and pinning an exact string
+    // makes every future bump a red test. What matters is that the feature is in a
+    // version at least this new; tag/package.json equality is enforced by publish.yml.
+    const semverGe = (v, min) => {
+      const a = String(v).split('.').map(Number), b = String(min).split('.').map(Number);
+      for (let i = 0; i < 3; i++) {
+        const x = a[i] || 0, y = b[i] || 0;
+        if (x !== y) return x > y;
+      }
+      return true;
+    };
+    check('package version is a semver at least 0.1.36 (no exact pin)',
+      /^\d+\.\d+\.\d+$/.test(String(pkg.version)) && semverGe(pkg.version, '0.1.36'),
+      'found ' + pkg.version);
     check('manifest declares dsh.client.platform = web', !!(pkg.dsh && pkg.dsh.client && pkg.dsh.client.platform === 'web'));
     check('exports keep . / ./client / ./lib/* / ./package.json',
       !!pkg.exports && pkg.exports['.'] === './lib/index.js' && pkg.exports['./client'] === './lib/client.js'

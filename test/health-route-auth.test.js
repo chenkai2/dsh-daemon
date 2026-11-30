@@ -96,7 +96,7 @@ check('the /dsh-daemon/command route rejects Origin-bearing requests (CSRF guard
 check('/dsh-daemon/command stays anonymous (the CLI curl sends no cookie)',
   !!commandRoute && /auth:\s*'anonymous'/.test(commandRoute.body));
 
-// ---- v0.1.37: the restart entry is session-gated, never anonymous ----------
+// ---- v0.1.36: the restart entry is session-gated, never anonymous ----------
 // These routes are called from a browser with the GUI session cookie, so
 // 'required' is correct here (unlike the cookie-less watchdog probes above).
 // A regression to 'anonymous' would expose a restart to any local process or
