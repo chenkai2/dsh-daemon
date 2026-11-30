@@ -316,16 +316,29 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
   finished and never blocks the next press.
 - Status writes are tmp+rename atomic (a reader never sees half a JSON document) and the
   read-modify-write is serialized by a **short lock** `.daemon-restart.status.lock`
-  (`<epoch-ms>:<pid>`; the critical section is two file operations, a dead owner or a 5 s old lock
-  is reclaimed at once, and a writer that cannot take it simply skips the update - status is
-  diagnostic and never blocks a restart). The plugin and the watchdog are two processes and both
-  use that lock plus the same monotonic merge, so "read the old record, someone advances it, write
-  the old phase back" can no longer happen. Nonces are restricted to `[A-Za-z0-9_-]{1,64}` and
-  invalid ones are dropped with a log line.
+  (`<epoch-ms>:<pid>:<rand>`; the critical section is two file operations, a dead owner or a 5 s
+  old lock is reclaimed at once, release is ownership-checked so a holder that lost its lease never
+  deletes the new owner's lock, and a writer that cannot take it simply skips the update - status is
+  diagnostic and never blocks a restart). The cost is known and bounded: the wait is synchronous, so
+  a contended caller blocks its event loop for at most 200 ms. The plugin and the watchdog are two
+  processes and both use that lock plus the same monotonic merge, so "read the old record, someone
+  advances it, write the old phase back" can no longer happen.
+- A deployment **without `node:fs`** (dynamic sandbox) cannot lock at all, so the fast path's `spawn`
+  diagnostic goes to a sidecar `.daemon-restart.spawn` (`{nonce, at, spawn}`) and that branch
+  **never touches** the status record - it is structurally incapable of regressing the phase. The
+  status route joins the sidecar back in only when its nonce matches the current record.
+- **No record, no restart**: if the `requested` write is dropped (lock timeout, unwritable state dir)
+  the route answers `503 {action:'retry'}` and writes **no** request file and spawns **nothing**
+  (`dsh_daemon_restart` returns an explicit failure line). Otherwise the caller would hold a nonce
+  the server never knew and the page would sit on "another restart took over" forever.
+  Nonces are restricted to `[A-Za-z0-9_-]{1,64}` and invalid ones are dropped with a log line.
 - There is ONE nonce source: the route writes it into status(requested), the request file and the
   fast path's `--nonce=`, and consumed/healthy/settled/failed reuse it, so one click cannot restart twice.
-- A nonce mismatch returns `409 {phase:'mismatch'}`; the client/page shows "another restart took
-  over" as a terminal state instead of retrying until timeout.
+- A nonce mismatch returns `409 {phase:'mismatch', superseded}`: with `superseded:true` (the record
+  really holds a newer nonce) the client/page shows "another restart took over" as a terminal state
+  instead of retrying until timeout. With `superseded:false` the record holds **no newer nonce than
+  the caller's** (its `requested` write never landed), so the outcome is unknown and the page
+  degrades with a reload instead of dead-ending on "superseded" without ever refreshing.
 - **`skipped` is reported honestly**: when `MIN_RESTART_GAP_MS` (15 s) skips the launch,
   status says `skipped`, not `healthy`; the client/page shows "the running process started
   less than 15 seconds ago, so nothing was restarted (already current)".
@@ -384,7 +397,8 @@ daemon/
 ├── .daemon-stopped        # pause flag: watchdog will not restart the server
 ├── .daemon-restart.lock   # restart-in-progress marker `<epoch-ms>:<pid>` (TTL 120 s; dead owner reclaimed at once)
 ├── .daemon-restart.request   # restart request from the Web UI/tool {nonce, port, at} (150 s TTL; atomically consumed by the next tick)
-├── .daemon-restart.status.lock   # short-lived read-modify-write lock `<epoch-ms>:<pid>` (TTL 5 s; dead owner reclaimed at once)
+├── .daemon-restart.status.lock   # short-lived read-modify-write lock `<epoch-ms>:<pid>:<rand>` (TTL 5 s; dead owner reclaimed at once; a holder that lost its lease never deletes the new owner's lock)
+├── .daemon-restart.spawn     # spawn diagnostic sidecar used ONLY where node:fs is unavailable {nonce, at, spawn}
 ├── .daemon-restart.status    # nonce-scoped restart outcome {nonce, phase, at, port, gen, error?, spawn?}; phase is monotonic, settled/failed/skipped are absorbing
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # claimed request (deleted after consumption; stale leftovers cleaned after 120 s)
 ├── .dsh-watchdog.pid      # watchdog PID
