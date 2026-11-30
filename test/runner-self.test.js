@@ -9,15 +9,21 @@
 //   1. every fixture EXECUTES (a pass, a fail, a crash and a hang must not stop
 //      the files behind them — that is exactly the `&&` bug this runner fixes);
 //   2. the summary counts and the exit code are right;
-//   3. the hang is reported as TIMEOUT and the run continues afterwards;
-//   4. `--list` prints the plan and runs nothing.
+//   3. the hang is reported as TIMEOUT (never as FAIL) and the run continues
+//      afterwards, and the summary says how long it ran before being killed;
+//   4. `--list` prints the plan and runs nothing;
+//   5. per-file timeout budgets: a file over ITS OWN budget times out while the
+//      other files keep the default, `--timeout` beats that budget, and the
+//      summary's slow tail names the right files in the right order.
 //
 // Fast and port-free on purpose: it is part of BOTH npm test and npm run test:ci.
+// All budgets here are milliseconds: the override path is exercised with
+// `--budget <stem>=<ms>`, so nothing waits minutes for a verdict.
 'use strict';
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 
 const root = path.join(__dirname, '..');
 const runner = path.join(__dirname, 'run-suite.js');
@@ -58,23 +64,63 @@ for (const [name, body] of Object.entries(files)) {
   fs.writeFileSync(path.join(fixtures, name), body);
 }
 
-function runRunner(args) {
-  const out = { code: 0, text: '', timedOut: false };
-  try {
-    out.text = execFileSync(process.execPath, [runner].concat(args), {
-      cwd: root,
-      encoding: 'utf8',
-      timeout: 120000,
-      env: Object.assign({}, process.env, { FIXTURE_MARKER: marker }),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (e) {
-    out.code = typeof e.status === 'number' ? e.status : 1;
-    out.text = String(e.stdout || '') + String(e.stderr || '');
-    out.timedOut = e.signal === 'SIGTERM';
-  }
-  return out;
+// A fixture that works for `ms` and then exits 0. Under its budget it would
+// PASS, so a TIMEOUT is unambiguously "the runner killed it", not "it failed".
+const sleepFixture = (name, ms) => fixtureHead(name)
+  + '\nsetTimeout(function () { process.exit(0); }, ' + ms + ');\n';
+
+// --- per-file budget fixtures ------------------------------------------------
+// 02 outlives ITS budget (200 ms below) while 01 and 03 run under the default,
+// which is the whole point of a per-file budget: the override must not be a
+// global cap in disguise.
+const budgetDir = path.join(tmp, 'budget');
+fs.mkdirSync(budgetDir, { recursive: true });
+for (const [name, body] of Object.entries({
+  '01-quick.test.js': sleepFixture('01-quick', 0),
+  '02-outlives-budget.test.js': sleepFixture('02-outlives-budget', 700),
+  '03-quick.test.js': sleepFixture('03-quick', 0),
+})) fs.writeFileSync(path.join(budgetDir, name), body);
+
+// --- slow-tail fixtures ------------------------------------------------------
+// Distinct durations with wide gaps: the slowest-N line must order them by
+// measured time, and must leave the fast ones out.
+const slowDir = path.join(tmp, 'slow');
+fs.mkdirSync(slowDir, { recursive: true });
+for (const [name, body] of Object.entries({
+  '01-instant.test.js': sleepFixture('01-instant', 0),
+  '02-slowest.test.js': sleepFixture('02-slowest', 500),
+  '03-middle.test.js': sleepFixture('03-middle', 250),
+  '04-fast.test.js': sleepFixture('04-fast', 60),
+})) fs.writeFileSync(path.join(slowDir, name), body);
+
+// stdout and stderr are kept apart on purpose: the validations below are
+// STDERR lines and a "did the runner warn?" assertion has to read stderr, not
+// a merged blob where a stdout line could satisfy it.
+function runScript(script, args, extraEnv) {
+  const env = Object.assign({}, process.env, { FIXTURE_MARKER: marker });
+  // This file legitimately exercises the LOCAL escape hatches (--timeout,
+  // --budget), and the runner refuses those when CI is set. Clear the CI flags
+  // so the fixtures behave identically on a laptop and on GitHub Actions
+  // (where CI=true), then let a test re-add them when IT wants the CI path.
+  delete env.CI;
+  delete env.GITHUB_ACTIONS;
+  Object.assign(env, extraEnv || {});
+  const r = spawnSync(process.execPath, [script].concat(args), {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 120000,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return {
+    code: typeof r.status === 'number' ? r.status : 1,
+    out: String(r.stdout || ''),
+    err: String(r.stderr || ''),
+    text: String(r.stdout || '') + String(r.stderr || ''),
+    timedOut: r.signal === 'SIGTERM',
+  };
 }
+function runRunner(args, extraEnv) { return runScript(runner, args, extraEnv); }
 function ranFiles() {
   try { return fs.readFileSync(marker, 'utf8').trim().split('\n').filter(Boolean); } catch (e) { return []; }
 }
@@ -134,9 +180,21 @@ function verdict(runText, name) {
     /2 passed, 2 failed, 1 timed out/.test(run.text), brief(run.text, 6));
   check('有失败时退出码非 0', run.code !== 0 && !run.timedOut,
     'code=' + run.code + ' timedOut=' + run.timedOut);
-  check('失败文件在汇总里被点名',
-    /failing files:.*02-fail\.test\.js/.test(run.text) && /failing files:.*04-hang\.test\.js/.test(run.text),
+  check('失败文件在 failing files 里被点名',
+    /failing files:.*02-fail\.test\.js/.test(run.text) && /failing files:.*03-crash\.test\.js/.test(run.text),
     brief(run.text, 6));
+  // A TIMEOUT is not a FAIL: it gets its own summary block, with the time it ran
+  // and the budget it hit — otherwise "slow machine" reads as "broken test".
+  check('TIMEOUT 不算进 failing files（不能和 FAIL 混为一谈）',
+    !/failing files:.*04-hang\.test\.js/.test(run.text), brief(run.text, 6));
+  check('汇总单独列出超时的文件、跑了多久、踩的是哪条预算',
+    /timed out \(killed, NOT a test failure/.test(run.text)
+      && /04-hang\.test\.js: ran \S+ before SIGTERM, budget 2\.0s from --timeout/.test(run.text),
+    brief(run.text, 8));
+  // "2 passed, 0 failed, 1 timed out" is easy to scan as green; the verdict line
+  // is the one a tired reader actually sees.
+  check('汇总有一行整轮 verdict，且不把超时读成绿',
+    /RESULT: NOT GREEN — 2 failed, 1 timed out/.test(run.out), brief(run.out, 6));
 
   // ===== 5. the runner's own output is streamed, not swallowed ===========
   check('失败文件自己的输出出现在结果里（不是只报一个退出码）',
@@ -144,7 +202,171 @@ function verdict(runText, name) {
   check('超时前那个文件的输出也在（hang 之前打的字没有丢）',
     run.text.indexOf('fixture 04 output: hanging') >= 0, brief(run.text, 8));
 
-  console.log(failures ? `\nFAILED (${failures})` : '\nrunner-self tests passed (discovery, continuation past fail/crash/timeout, summary counts, --list)');
+  // ===== 6. per-file budgets ============================================
+  // 02 sleeps 700 ms; only 02 gets a 200 ms budget. It must time out, 01 and 03
+  // must still run under the default, and the exit code must be the timeout.
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const budgeted = runRunner(['--dir', budgetDir, '--budget', '02-outlives-budget=200']);
+  check('per-file 预算：超出自己预算的文件报 TIMEOUT（不是 FAIL）',
+    verdict(budgeted.text, '02-outlives-budget.test.js') === 'TIMEOUT', brief(budgeted.text, 10));
+  check('per-file 预算：banner 写清踩的是哪条预算和来源',
+    /=== TIMEOUT .*02-outlives-budget\.test\.js.*# killed at its 200ms budget \(--budget\)/.test(budgeted.text),
+    brief(budgeted.text, 10));
+  check('per-file 预算：超时之后仍然继续跑下一个文件',
+    ranFiles().join(',') === '01-quick,02-outlives-budget,03-quick',
+    'ran=' + JSON.stringify(ranFiles()));
+  check('per-file 预算：其余文件不受影响（仍然 PASS）',
+    verdict(budgeted.text, '01-quick.test.js') === 'PASS'
+      && verdict(budgeted.text, '03-quick.test.js') === 'PASS',
+    brief(budgeted.text, 10));
+  check('per-file 预算：汇总 2 passed, 0 failed, 1 timed out，退出码非 0',
+    /2 passed, 0 failed, 1 timed out/.test(budgeted.text) && budgeted.code !== 0 && !budgeted.timedOut,
+    'code=' + budgeted.code + ' ' + brief(budgeted.text, 6));
+
+  // ===== 7. --timeout beats the per-file budget =========================
+  // Same fixture and the same tiny budget, plus an explicit --timeout: the 700 ms
+  // sleeper must now finish normally, which only happens if --timeout won.
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const cliWins = runRunner([
+    '--dir', budgetDir, '--budget', '02-outlives-budget=200', '--timeout', '5000',
+  ]);
+  check('--timeout 压过 per-file 预算：同一文件变成 PASS',
+    verdict(cliWins.text, '02-outlives-budget.test.js') === 'PASS', brief(cliWins.text, 10));
+  check('--timeout 压过 per-file 预算：整轮全绿且退出码 0',
+    cliWins.code === 0 && /3 passed, 0 failed, 0 timed out/.test(cliWins.text),
+    'code=' + cliWins.code + ' ' + brief(cliWins.text, 6));
+  check('--timeout 生效时运行头明说是它覆盖了一切',
+    /per-file timeout .*\(--timeout, overrides per-file budgets\)/.test(cliWins.text),
+    brief(cliWins.text, 4));
+  check('--timeout 与 --budget 同时给：明说 --budget 被忽略（不静默丢弃）',
+    /note: --timeout overrides --budget; ignoring 02-outlives-budget/.test(cliWins.err),
+    brief(cliWins.err, 3));
+  check('全绿时 verdict 行写 OK 并带上文件数',
+    /RESULT: OK — 3 passed/.test(cliWins.out), brief(cliWins.out, 4));
+
+  // ===== 8. slow tail in the summary ====================================
+  // Durations are 500 / 250 / 60 / ~0 ms: the line must order by measured time
+  // and leave the fast files out.
+  const slowed = runRunner(['--dir', slowDir, '--slowest', '2']);
+  // Parse into names, not "does this substring appear in whatever line we found":
+  // on a missing line the old indexOf assertions were vacuously true.
+  const slowNames = (() => {
+    const m = String(slowed.out).match(/^ slowest (\d+): (.*)$/m);
+    if (!m) return { count: null, names: [] };
+    return { count: Number(m[1]), names: m[2].split(', ').map((s) => s.replace(/ \S+$/, '')) };
+  })();
+  check('slowest-N：正好列出 N=2 个，且按耗时从慢到快（解析出名单再比）',
+    slowNames.count === 2 && slowNames.names.join(',') === '02-slowest.test.js,03-middle.test.js',
+    'count=' + slowNames.count + ' names=' + JSON.stringify(slowNames.names));
+  check('slowest-N：快文件不在名单里（名单非空所以不是空转）',
+    slowNames.names.length === 2
+      && slowNames.names.indexOf('01-instant.test.js') < 0
+      && slowNames.names.indexOf('04-fast.test.js') < 0,
+    JSON.stringify(slowNames.names));
+  check('slowest-N：这轮本身仍然全绿', slowed.code === 0 && /4 passed, 0 failed, 0 timed out/.test(slowed.text),
+    'code=' + slowed.code + ' ' + brief(slowed.text, 6));
+  const noSlow = runRunner(['--dir', slowDir, '--slowest', '0']);
+  // "no line" alone also passes on a runner that ignores the flag entirely, so
+  // pin the positive half in the same assertion: the run still executed all four
+  // files, still counted them, and still exited 0.
+  check('--slowest 0 只是关掉名单，不影响执行与判定',
+    !/^ slowest \d+: /m.test(noSlow.out)
+      && noSlow.code === 0
+      && /4 passed, 0 failed, 0 timed out/.test(noSlow.out)
+      && (noSlow.out.match(/^=== PASS /gm) || []).length === 4,
+    'code=' + noSlow.code + ' pass=' + (noSlow.out.match(/^=== PASS /gm) || []).length
+      + ' ' + brief(noSlow.out, 6));
+
+  // ===== 9. overrides are validated, never silently ignored =============
+  // A budget you believe in but that is not in force is how "green locally, red
+  // in CI" happens: every one of these used to exit 0 without a word.
+
+  // (a) --list used to return before ANY validation.
+  const listTypo = runRunner(['--list', '--budget', 'pluginless-healht=60000']);
+  check('--list 也校验 --budget 拼错：exit 2，且不把伪造预算当生效值打印',
+    listTypo.code === 2
+      && /--budget names file\(s\) this run will not execute: pluginless-healht/.test(listTypo.err)
+      && listTypo.out.indexOf('pluginless-healht') < 0,
+    'code=' + listTypo.code + ' out=' + brief(listTypo.out, 3) + ' err=' + brief(listTypo.err, 3));
+
+  // (b) the target set must be "this run's plan", not "every file on disk".
+  const filteredOut = runRunner(['--dir', budgetDir, '--only', '01-quick', '--budget', '03-quick=100']);
+  check('--budget 指向被 --only 过滤掉的文件：exit 2（不是静默不生效）',
+    filteredOut.code === 2 && /will not execute: 03-quick/.test(filteredOut.err),
+    'code=' + filteredOut.code + ' ' + brief(filteredOut.err, 3));
+  const ciSkipped = runRunner(['--ci', '--budget', 'harness=1000']);
+  check('--ci --budget harness：harness 不在 CI 计划里 → exit 2',
+    ciSkipped.code === 2 && /will not execute: harness/.test(ciSkipped.err),
+    'code=' + ciSkipped.code + ' ' + brief(ciSkipped.err, 3));
+
+  // (c) the local escape hatches must not exist inside the publish gate.
+  const ciTimeout = runRunner(['--list', '--timeout', '5000'], { CI: '1' });
+  check('CI 下 --timeout 直接 exit 2，并指向 PER_FILE_TIMEOUT_MS',
+    ciTimeout.code === 2 && /--timeout refused under CI/.test(ciTimeout.err)
+      && /PER_FILE_TIMEOUT_MS/.test(ciTimeout.err),
+    'code=' + ciTimeout.code + ' ' + brief(ciTimeout.err, 3));
+  const ciBudget = runRunner(['--dir', budgetDir, '--budget', '01-quick=1000'], { GITHUB_ACTIONS: 'true' });
+  check('CI 下 --budget 同样 exit 2（只 gate 一个等于装饰）',
+    ciBudget.code === 2 && /--budget refused under CI/.test(ciBudget.err),
+    'code=' + ciBudget.code + ' ran=' + JSON.stringify(ranFiles()));
+  const ciPlain = runRunner(['--list'], { CI: '1' });
+  check('CI 下不带逃生门参数照常工作（gate 只针对 flag，不影响发布门禁）',
+    ciPlain.code === 0 && /^plan \(/m.test(ciPlain.out), 'code=' + ciPlain.code + ' ' + brief(ciPlain.out, 4));
+
+  // ===== 10. a file near its budget says so in the summary ==============
+  // 700 ms of work against a 1000 ms budget: a passive warning for whoever reads
+  // the log, instead of waiting for the eventual TIMEOUT.
+  const near = runRunner(['--dir', budgetDir, '--budget', '02-outlives-budget=1000']);
+  check('用掉预算 60% 以上的文件在汇总里自报用量',
+    /02-outlives-budget\.test\.js: used \d+% of its 1\.0s budget \(--budget\)/.test(near.out)
+      && verdict(near.out, '02-outlives-budget.test.js') === 'PASS',
+    brief(near.out, 8));
+  check('自报只针对过线的文件，快文件不刷屏',
+    !/01-quick\.test\.js: used /.test(near.out) && !/03-quick\.test\.js: used /.test(near.out),
+    brief(near.out, 6));
+
+  // ===== 11. the declared budget table still matches real files =========
+  // This is the cheap guard for "renamed the file, forgot the table": the runner
+  // warns on stderr, so asserting NO warn on the real tree is the pin.
+  const repoList = runRunner(['--list']);
+  check('预算表每个 key 都对应真实文件：--list 成功、打印预算、且没有 stale warn',
+    repoList.code === 0
+      && /per-file budgets declared in this runner/.test(repoList.out)
+      && !/matches no test file/.test(repoList.err),
+    'code=' + repoList.code + ' err=' + brief(repoList.err, 3));
+
+  // ===== 12. the two table guards actually fire ========================
+  // The real table is (correctly) healthy, so break a COPY: this is the only way
+  // to prove the guard is not dead code. Each transform is exact-string based and
+  // fails loudly (exit 0 instead of 2, or no warn) if the source is reformatted.
+  const copyRoot = path.join(tmp, 'runner-copies');
+  function injectCopy(name, transform) {
+    const dir = path.join(copyRoot, name, 'test');
+    fs.mkdirSync(dir, { recursive: true });
+    const src = fs.readFileSync(runner, 'utf8');
+    const out = transform(src);
+    // No match means the source was reformatted: return null so the assertions
+    // below go red instead of the whole file dying with an exception.
+    if (out === src) return null;
+    fs.writeFileSync(path.join(dir, 'run-suite.js'), out);
+    return path.join(dir, 'run-suite.js');
+  }
+  const zeroBudget = injectCopy('zero-budget',
+    (s) => s.replace("'pluginless-health': 25 * 60 * 1000,", "'pluginless-health': 0,"));
+  const zeroRun = zeroBudget ? runScript(zeroBudget, ['--list']) : null;
+  check('预算表值非法（0）→ exit 2 并点名 key（0 会让文件立刻 TIMEOUT）',
+    !!zeroRun && zeroRun.code === 2
+      && /PER_FILE_TIMEOUT_MS\["pluginless-health"\] must be a positive number of ms, got 0/.test(zeroRun.err),
+    zeroRun ? 'code=' + zeroRun.code + ' ' + brief(zeroRun.err, 3) : 'transform matched nothing');
+  const ghostBudget = injectCopy('ghost-budget',
+    (s) => s.replace("'pluginless-health': 25 * 60 * 1000,",
+      "'pluginless-health': 25 * 60 * 1000,\n  'ghost-file': 90000,"));
+  const ghostRun = ghostBudget ? runScript(ghostBudget, ['--list']) : null;
+  check('预算表指向不存在的文件 → 警告（stale warn 本身也被钉住）',
+    !!ghostRun && ghostRun.code === 0 && /per-file budget "ghost-file" matches no test file/.test(ghostRun.err),
+    ghostRun ? 'code=' + ghostRun.code + ' err=' + brief(ghostRun.err, 3) : 'transform matched nothing');
+
+  console.log(failures ? `\nFAILED (${failures})` : '\nrunner-self tests passed (discovery, continuation past fail/crash/timeout, summary counts, --list, per-file budgets, --timeout precedence, slow tail, override validation + CI gate, budget self-report, table guards)');
   console.log('sandbox: ' + tmp);
   process.exit(failures ? 1 : 0);
 })();

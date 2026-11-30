@@ -408,7 +408,9 @@ npm test                                      # 全量：harness 先行 + 全部
 npm run test:ci                               # CI / 发布门禁：跳过 startup-grace、restart-loop、update-gate、harness
 node test/run-suite.js --list                 # 只打印计划，一个都不跑（两种模式都支持）
 node test/run-suite.js --ci --only web-auth   # 只跑路径含该子串的文件，本地迭代用
-node test/run-suite.js --timeout 600000       # 单文件超时，默认 15 分钟
+node test/run-suite.js --timeout 600000       # 所有文件统一 10 分钟（覆盖按文件预算）
+node test/run-suite.js --budget web-auth=90000   # 临时给单个文件改预算（可重复）
+node test/run-suite.js --slowest 5            # 汇总多列几个最慢文件（默认 3，0 = 关掉）
 ```
 
 **为什么不再用 `&&` 串。** 以前的 `test` / `test:ci` 是两条很长的
@@ -420,8 +422,48 @@ node test/run-suite.js --timeout 600000       # 单文件超时，默认 15 分�
 
 `test/run-suite.js` 把每个文件放进**自己的子进程**，逐条打印 `PASS` / `FAIL (exit N)` /
 `TIMEOUT`，**失败也继续**，最后给一张（文件、耗时、结果）汇总表，任意一条不过就以非 0 退出。
-单文件超时（默认 15 分钟，`--timeout`）按**进程组** kill，测试自己拉起的 watchdog /
-`dsh web` 不会被留在机器上。
+超时按**进程组** kill，测试自己拉起的 watchdog / `dsh web` 不会被留在机器上。
+
+**超时预算按文件给，不是一个全局 15 分钟。** 套件里有一个文件天然最慢（2026-11-30 实测，
+`npm run test:ci` 计划）：
+
+```
+test/pluginless-health.test.js    5m57s    ← 一个文件顶 6 个
+test/web-auth-refresh.test.js     1m07s
+test/restart-request.test.js        47s    （机器忙时到 1m24s）
+其余 18 个文件                     < 3s
+```
+
+一个全局上限两个方向都不对：定得紧，机器上同时跑几套测试时 `pluginless-health` 会撞线，
+而 TIMEOUT 看上去和"测试挂了"一样；定得松（给它 25 分钟），真卡住的 3 秒小文件也要 25 分钟
+才有人管。所以 runner 顶部有一张 `PER_FILE_TIMEOUT_MS` 表，**只**给确实慢的文件单独预算
+（每条必须带一行原因），其余文件继续吃 15 分钟默认值（`DEFAULT_TIMEOUT_MS`）。
+
+优先级（从高到低）：
+
+1. 命令行 `--timeout`：覆盖**一切**，是"这台机器今天就是慢"的本地总闸；
+2. `--budget <文件名去扩展名>=<ms>`：一次性给某个文件改预算，可以写多次；
+3. `PER_FILE_TIMEOUT_MS` 表（当前只有 `pluginless-health`：25 分钟，约实测 4 倍）;
+4. 默认 15 分钟。
+
+这两个逃生门**只在本地有效**：`CI` / `GITHUB_ACTIONS` 被设置时 `--timeout` 与 `--budget`
+一律 **exit 2**，错误信息指向 `PER_FILE_TIMEOUT_MS`（发布门禁必须用声明过的预算，不能让
+某次提交用 flag 悄悄放大；仓库里已有先例：`prepublishOnly` 也靠 `GITHUB_ACTIONS` 判断）。
+两者同时给时，`--timeout` 生效并**明确提示** `--budget` 被忽略；`--budget` 写错文件名
+（拼错，或被 `--only` / 模式跳过、本轮根本不会执行）同样是 exit 2——包括 `--list`，
+因为"打印了预算但没生效"比直接报错更难查。
+
+**`TIMEOUT` 不是 `FAIL`。** 单文件 banner 会写成
+`=== TIMEOUT  test/pluginless-health.test.js  [25m03s]   # killed at its 25m00s budget (per-file)`；
+汇总表 `result` 列的取值就是 `TIMEOUT`（与 `FAIL` 并列但不同），表下再单独一段写「这个文件
+跑了多久、踩的是哪条预算」，**不会**混进 `failing files`（那一段只列真正的 FAIL），退出码
+仍然非 0。计数行下面还有一行整轮 verdict（`RESULT: OK — 21 passed` /
+`RESULT: NOT GREEN — 1 timed out (see below)`），因为 `0 failed, 1 timed out` 扫一眼很容易
+当成绿。汇总会打印最慢的 N 个文件（`--slowest`，默认 3，`0` 关掉）——某个文件挤进慢名单
+前列，就是该复核预算的时候；用掉预算 **60% 以上**的文件也会在汇总里自报一行
+（`used 85% of its 25m00s budget (per-file)`），这是给"只看日志、不看慢名单"的人的最后提醒。
+预算表本身也有两道自检：值不是正数（比如 `0`）→ exit 2；表里的文件名对不上真实文件
+（改名/删除）→ stderr 警告「falls back to the default」，不会静默失效。
 
 **新增用例不需要改任何脚本**：把 `test/<名字>.test.js` 丢进 `test/` 就会被发现（`*.test.js`
 排序执行，`test/harness.js` 作为全量模式的特殊第一步）。模式差异只写在 runner 顶部的一张
@@ -433,7 +475,12 @@ node test/run-suite.js --timeout 600000       # 单文件超时，默认 15 分�
 
 runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）：临时造一批
 通过/失败/崩溃/挂死的假测试文件，断言"失败之后仍然继续执行、汇总计数正确、超时报
-`TIMEOUT`、`--list` 只打印计划"。
+`TIMEOUT` 而不是 `FAIL` 且继续跑下一个、`--list` 只打印计划"；另外用毫秒级预算验证
+"超出自己预算的文件 TIMEOUT、其余文件不受影响"、"`--timeout` 压过按文件预算"、
+"慢名单按耗时排序且不混入快文件"，以及三条"不能被静默忽略"的规矩（`--list` 也校验
+`--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
+预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
+exit 2 / 警告真的会触发）。
 ### v0.1.36 — macOS/Homebrew 韧性 + 安装设置持久化 + stop 标记（issue #13）
 
 **现场**（issue #13，macOS + Homebrew node 26 + dsh 0.2.x）：`brew upgrade node` 后 LaunchAgent 指向被删掉的
