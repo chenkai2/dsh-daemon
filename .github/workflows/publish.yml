@@ -25,6 +25,10 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # The suite is budgeted per file (test/run-suite.js), so "everything is slow"
+    # can add up: 21 files × their own budget is hours. GH's default is 360 min;
+    # a green run is ~9 min, and a run past 30 min is stuck, not slow.
+    timeout-minutes: 30
     environment: npm-publish  # 与 npm 侧 Trusted Publisher 里填的 environment 一致
     steps:
       - uses: actions/checkout@v4        # 建议后续钉到 commit SHA
