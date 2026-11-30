@@ -227,23 +227,31 @@ dsh-daemon logs — dsh web startup diagnostics
   `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=request-file nonce=<nonce>`
   （失败是 `[restart] failed: unhealthy ...`）。`dsh-daemon logs` 里 grep `[restart] done:` 即可判定。
 - `GET /dsh-daemon/restart-status?nonce=...`（`auth: 'required'`）只返回非敏感字段
-  （nonce/phase/at/port/gen/error/spawn 摘要），供客户端或脚本核对本次重启。`gen` 是
+  （nonce/phase/at/port/gen/settledBy/error/spawn 摘要），供客户端或脚本核对本次重启。`gen` 是
   `.dsh-web.started` 代次锚点，nonce 仍是主标识。
 - **就绪阶段（页面什么时候刷新）**：`requested → consumed → healthy → settled`。
   `healthy` 只证明 `/health` 已应答 200，**不等于 GUI 可用**：`dsh web` 的插件 loader 在
   `/health` 之后才跑完，本机实测「停止 → 拉起」3.0s，而 token 行要到 **+20.3s** 才出现，
-  中间十几秒页面回来只会转圈。`settled` 才是「新一代真的就绪」：watchdog 在 `seedWebAuth()`
-  写入 `.web-auth-url`（token 行 = loader 已 settle）的那一刻把**同一条记录**推进到
-  `settled`；没有 token 可等时（dsh < `DSH_TOKEN_AUTH_MIN`、或 token 行始终不出现）则以
-  现有的有界 auth 等待（`DSH_DAEMON_AUTH_WAIT`，默认 20s）到期为 settle 点 —— 重启永远不会
-  卡在 `healthy`。长驻 watchdog 在等待结束后仍会继续轮询，慢 loader 之后出现 token 也会落到
-  `settled`。推进受 **nonce + 代次** 双重保护：更新的按键（不同 nonce）或自愈重启（不同
-  `gen`）的记录绝不会被旧流程改写。
+  中间十几秒页面回来只会转圈。`settled` 才是刷新点，由 watchdog 在**同一条记录**上推进，
+  并写明 `settledBy` 记的是**哪种观察**：
+  - `settledBy: 'token'` —— `seedWebAuth()` 写入 `.web-auth-url`（token 行 = 本代 loader 已
+    settle），是「新一代真的就绪」；
+  - `settledBy: 'timeout'` —— 没有 token 可等（dsh < `DSH_TOKEN_AUTH_MIN`、或 token 行始终不
+    出现），以现有的有界 auth 等待（`DSH_DAEMON_AUTH_WAIT`，默认 20s）到期为 settle 点。
+    **这个到期判定是终局、不做事后纠正**：等待窗口就是这个流程唯一的观察窗口，更慢的 loader
+    会留下一条 `'timeout'` 记录 —— 页面据此说「插件可能仍在加载」而**不**说「重启完成」。
+    取舍是有界的：最多像本功能之前那样刷新进一个还在启动的 GUI，**永不**假报失败、永不挂死。
+  推进受 **nonce + 代次** 双重保护：更新的按键（不同 nonce）或自愈重启（不同 `gen`）的记录
+  绝不会被旧流程改写。
 - **降级规则**：客户端与控制页在只看到 `healthy` 时显示「重启完成，正在等待插件就绪…」并
-  继续轮询；60 秒内没有 `settled` 就**照旧刷新**并说明「没等到插件就绪信号，先刷新页面」——
-  不挂死，也不谎报失败。`failed` / `skipped` / 409（被接管）/ 轮询超时的处理不变；旧 watchdog
+  继续轮询；60 秒内没有 `settled` 就**照旧刷新**并说明「已等待 60 秒仍未收到插件就绪信号」——
+  不挂死，也不谎报完成。`failed` / `skipped` / 409（被接管）/ 轮询超时的处理不变；旧 watchdog
   根本不写状态（`fallback:false`）时仍是「结果未知 + `dsh_daemon_reinstall`」，不会去等一个
   永远不会来的 `settled`。
+- **`healthy` 也算「进行中」**：就绪闸门会让记录在 `healthy` 上停留最多一个有界 auth 等待
+  （~20s），所以路由的进行中守卫把它一并算进去（`409` + 剩余时间）。否则第二个外部请求在这
+  个窗口里会被接受：≥15s 会真的再重启一次、把快就绪的 GUI 杀掉；<15s 会写一条 `skipped`，
+  而第一个调用方只会拿到 nonce 不匹配 —— 两边都不刷新。`settled` 是终态，不阻挡下一次按键。
 - 状态写入用 tmp+rename（读不到半截 JSON）；nonce 只接受 `[A-Za-z0-9_-]{1,64}`，不合法直接丢弃并记日志。
 - nonce 只有一个来源：路由生成后同时写进 status(requested)、请求文件、`--nonce=` 快路径参数，
   后续 consumed/healthy/settled/failed 全部沿用同一个值；不会出现一次点击重启两次。
@@ -519,9 +527,11 @@ start 清除 → uninstall 清除 → 无参 uninstall 默认 purge）、`regist
   客户端与页面据此判定成功/失败，不再用 `/health` 200 猜测。
 - 就绪阶段 `requested → consumed → healthy → settled`：`healthy` 只代表 `/health` 已应答 200，
   而插件 loader 在它之后才跑完（本机实测 3.0s 拉起、20.3s 才等到 token 行）⇒ 页面按
-  `settled` 刷新（token 行出现，或没有 token 可等时以有界的 `DSH_DAEMON_AUTH_WAIT` 到期为
-  settle 点），推进受 nonce + 代次保护；只看到 `healthy` 时显示「正在等待插件就绪…」，60 秒
-  内没有 `settled` 就照旧刷新并说明（不挂死、不谎报失败）。
+  `settled` 刷新，并据 `settledBy` 区分来源：`'token'`（token 行出现，loader 真的 settle 了）
+  与 `'timeout'`（没有 token 可等，以有界的 `DSH_DAEMON_AUTH_WAIT` 到期为准；**终局、不做事后
+  纠正**，页面因此说「插件可能仍在加载」而不是「重启完成」）。推进受 nonce + 代次保护，
+  `healthy` 也算「进行中」（路由 409）；只看到 `healthy` 时显示「正在等待插件就绪…」，60 秒内
+  没有 `settled` 就照旧刷新并说明（不挂死、不谎报完成）。
 - watchdog 写可判定结果行：`[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=…`。
 - `GET /dsh-daemon/ui`：自包含控制页（内联 CSS、HTML 转义、CSP），按钮 + 状态行，
   有回合/作业在跑时二次确认；按 nonce 状态自动刷新。
@@ -542,8 +552,9 @@ start 清除 → uninstall 清除 → 无参 uninstall 默认 purge）、`regist
 busy 二次确认、启动梯子、控制页内联脚本的真实行为（vm 驱动假 DOM/fetch）以及 client 闭包工厂；
 `test/restart-request.test.js` 用真实生成的 watchdog + 假 dsh web 验证「一个请求只重启一次、
 消费后删除、重复 tick 不再重启、owner 被杀后由下个 tick 接管、`start` 清理暂停期请求、
-TTL/端口守卫」，以及就绪阶梯（token 出现 ⇒ `healthy → settled`；无 token ⇒ 有界等待到期后
-`settled`；更新的 nonce 不被旧流程推进），两者都已进
+TTL/端口守卫」，以及就绪阶梯（token 出现 ⇒ `healthy → settled` 且 `settledBy:'token'`；无
+token ⇒ 有界等待到期后 `settledBy:'timeout'`；更新的 nonce、以及流程中途换了代次，都不会被
+旧流程推进；`healthy` 期间的第二次请求被 409 拒），两者都已进
 `test:ci`。
 
 **已知边界**：升级后的第一个窗口内，若生成物还是旧协议（`fallback:false`），请求文件兜底与

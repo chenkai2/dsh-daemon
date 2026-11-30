@@ -278,26 +278,37 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
   `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=request-file nonce=<nonce>`
   (`[restart] failed: unhealthy ...` on failure). Grep `[restart] done:` in `dsh-daemon logs`.
 - `GET /dsh-daemon/restart-status?nonce=...` (`auth: 'required'`) returns non-sensitive fields
-  only (nonce/phase/at/port/gen/error/spawn summary) for the client or scripts. `gen` is the
+  only (nonce/phase/at/port/gen/settledBy/error/spawn summary) for the client or scripts. `gen` is the
   `.dsh-web.started` generation anchor; the nonce stays the primary identity.
 - **Readiness ladder (when the page reloads)**: `requested -> consumed -> healthy -> settled`.
   `healthy` only proves `/health` answered 200 - it does **not** mean the GUI is usable: `dsh
   web`'s plugin loader finishes AFTER `/health`, and on the live machine the stop->launch hop took
   3.05s while the auth token line arrived at **+20.3s**; a page that comes back in between just
-  spins. `settled` is "this generation is really ready": the watchdog advances the SAME record
-  the moment `seedWebAuth()` writes `.web-auth-url` (that token line means the loader has
-  settled). When no token can be waited for (dsh below `DSH_TOKEN_AUTH_MIN`, or a token line that
-  never appears) the existing bounded auth wait (`DSH_DAEMON_AUTH_WAIT`, default 20s) expiring IS
-  the settle point, so a restart can never sit in `healthy` forever; the resident watchdog keeps
-  polling afterwards, so a slow loader still lands on `settled`. Advancing is guarded by **nonce
-  + generation**: a newer key press (different nonce) or a self-heal relaunch (different `gen`) is
-  never rewritten by a stale flow.
+  spins. The watchdog advances the SAME record to `settled` and records WHICH observation did it
+  in `settledBy`:
+  - `settledBy: 'token'` - `seedWebAuth()` wrote `.web-auth-url` (that token line means this
+    generation's loader has settled), i.e. the GUI really is ready;
+  - `settledBy: 'timeout'` - no token could be waited for (dsh below `DSH_TOKEN_AUTH_MIN`, or a
+    token line that never appears), so the existing bounded auth wait (`DSH_DAEMON_AUTH_WAIT`,
+    default 20s) expiring IS the settle point. That expiry is **final and never corrected
+    afterwards**: the wait is the only observation window the flow has, so a slower loader leaves
+    a `'timeout'` record and the page says "the plugins may still be loading" instead of
+    "restart done". The trade is bounded: at worst one reload into a still-starting GUI (= the
+    behaviour before this feature), never a fake failure, never a hang.
+  Advancing is guarded by **nonce + generation**: a newer key press (different nonce) or a
+  self-heal relaunch (different `gen`) is never rewritten by a stale flow.
 - **Degrade rule**: seeing only `healthy`, the client and the control page show "restart done,
   waiting for the plugins to settle..." and keep polling; with no `settled` within 60s they reload
-  anyway and say so - never hang, never claim failure. `failed` / `skipped` / 409 (superseded) /
-  poll timeout behave exactly as before, and an old watchdog that writes no status at all
-  (`fallback:false`) keeps its "outcome unknown + `dsh_daemon_reinstall`" message instead of
-  waiting for a `settled` that will never come.
+  anyway and say so ("no readiness signal after 60s") - never hang, never claim completion.
+  `failed` / `skipped` / 409 (superseded) / poll timeout behave exactly as before, and an old
+  watchdog that writes no status at all (`fallback:false`) keeps its "outcome unknown +
+  `dsh_daemon_reinstall`" message instead of waiting for a `settled` that will never come.
+- **`healthy` counts as in flight**: the readiness gate parks the record on `healthy` for up to
+  the bounded auth wait (~20s), so the route's in-progress guard covers it too (`409` + remaining
+  time). Otherwise a second external request in that window is accepted: at >=15s it really
+  restarts again and kills a GUI that is seconds from being ready, and at <15s it writes `skipped`
+  while the first caller only sees a nonce mismatch - so NEITHER page reloads. `settled` is
+  finished and never blocks the next press.
 - Status writes are tmp+rename atomic (a reader never sees half a JSON document); nonces are
   restricted to `[A-Za-z0-9_-]{1,64}` and invalid ones are dropped with a log line.
 - There is ONE nonce source: the route writes it into status(requested), the request file and the
@@ -632,10 +643,13 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
 - Readiness ladder `requested -> consumed -> healthy -> settled`: `healthy` only means `/health`
   answered 200 while the plugin loader runs after it (live measurement: 3.0s to a launched web,
   20.3s to the auth token line), so the page reloads on `settled` — the moment this generation's
-  token line appears, or the bounded `DSH_DAEMON_AUTH_WAIT` expiring when no token is coming —
-  advanced under a nonce + generation guard. A `healthy`-only record keeps the page waiting
-  ("waiting for the plugins to settle...") and reloads after a 60s grace with an honest note
-  (never hangs, never claims failure).
+  token line appears (`settledBy:'token'`), or the bounded `DSH_DAEMON_AUTH_WAIT` expiring when no
+  token is coming (`settledBy:'timeout'`, final and never corrected: the wait is the flow's only
+  observation window, and the page then says the plugins may still be loading instead of "done").
+  Advancing is guarded by nonce + generation, and `healthy` counts as in flight in the route's
+  409 guard. A `healthy`-only record keeps the page waiting ("waiting for the plugins to
+  settle...") and reloads after a 60s grace with an honest note (never hangs, never claims
+  completion).
 - The watchdog writes `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=…`.
 - `GET /dsh-daemon/ui`: a self-contained control page (inline CSS, HTML escaping, CSP) with
   a status line, a second confirmation while turns run, and a button that reloads on the
@@ -662,8 +676,10 @@ files, lock freshness, the busy second confirmation, the launcher ladder, the co
 inline script driven for real (vm + fake DOM/fetch) and the client factory; `test/restart-request.test.js`
 runs the real generated watchdog against a fake dsh web to pin "one request = one restart,
 consumed and deleted, repeat ticks do not restart, a killed owner is taken over by the next
-tick, TTL/port guards" plus the readiness ladder (a token appearing advances healthy -> settled;
-no token settles after the bounded auth wait; a newer nonce is never advanced by the old flow). Both are in `test:ci`. In a mocked ctx it also covers
+tick, TTL/port guards" plus the readiness ladder (a token appearing advances healthy -> settled
+with settledBy:'token'; no token settles as settledBy:'timeout' after the bounded auth wait; a
+newer nonce, and a generation change under the flow, are never advanced by the old flow; a second
+press during `healthy` is refused with 409). Both are in `test:ci`. In a mocked ctx it also covers
 202/403/409, "no spawn" (`DSH_DAEMON_TEST_SPAWN_LOG` seam — it never restarts anything), the
 control page's escaping, the client factory's `id` / `require` allow-list /
 `__ModuleLoader__.load`, and the `exports` resolution contract through a real `node_modules`

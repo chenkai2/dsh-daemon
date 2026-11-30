@@ -344,7 +344,7 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       && t.restartConfirmMessages(3)[1].indexOf('3 个') !== -1);
     // Null-safe: on the pre-change code there is no `settled` plan at all, and a
     // TypeError here would abort the file instead of reporting a readable FAIL.
-    const planOf = (phase) => ((typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan(phase) : null) || {});
+    const planOf = (phase, settledBy) => ((typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan(phase, settledBy) : null) || {});
     check('the outcome plan reloads on settled, NOT on healthy (healthy is the middle rung)',
       typeof t.restartOutcomePlan === 'function'
       && planOf('settled').reload === true
@@ -355,12 +355,22 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('the degrade rule is a bounded grace that still reloads (never hangs, never claims failure)',
       typeof t.SETTLE_GRACE_MS === 'number' && t.SETTLE_GRACE_MS > 0 && t.SETTLE_GRACE_MS <= 120000
       && planOf('degraded').reload === true && String(planOf('degraded').detail || '').indexOf('插件就绪') !== -1);
+    // A restart that settled only because the bounded auth wait ran out has NOT
+    // proven the GUI is usable: it must still reload (no hang, no fake failure)
+    // but it must not say "done".
+    check('settledBy=timeout says the plugins may still be loading, settledBy=token says done',
+      typeof t.restartOutcomePlan === 'function'
+      && planOf('settled', 'token').reload === true
+      && String(planOf('settled', 'token').detail || '').indexOf('重启完成') !== -1
+      && planOf('settled', 'timeout').reload === true
+      && String(planOf('settled', 'timeout').detail || '').indexOf('重启完成') === -1
+      && String(planOf('settled', 'timeout').detail || '').indexOf('可能仍在加载') !== -1);
     check('the fallback poll window is at least 8 minutes (server sends the real one)',
       typeof t.DEFAULT_POLL_TIMEOUT_MS === 'number' && t.DEFAULT_POLL_TIMEOUT_MS >= 8 * 60 * 1000);
 
     async function runStatusWatch(phases, opts) {
       const o = opts || {};
-      let at = 0; let i = 0; const queue = []; const done = []; const updates = [];
+      let at = 0; let i = 0; const queue = []; const done = []; const updates = []; let lastPlan = null;
       t.watchRestart({ nonce: 'n1', started: 0, timeoutMs: o.timeoutMs || 600000 }, {
         now: () => at,
         setTimeout: (fn) => { queue.push(fn); },
@@ -368,7 +378,10 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
           json: () => {
             const phase = phases[Math.min(i, phases.length - 1)];
             i += 1;
-            return Promise.resolve({ ok: true, phase });
+            const body = { ok: true, phase };
+            if (o.settledBy) body.settledBy = o.settledBy;
+            lastPlan = body;
+            return Promise.resolve(body);
           },
         }),
         onUpdate: (body) => updates.push(body.phase),
@@ -384,7 +397,7 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
           for (let k = 0; k < 10; k++) await Promise.resolve();
         }
       } catch (e) { error = String((e && e.message) || e); }
-      return { done, updates, at, error };
+      return { done, updates, at, error, lastPlan };
     }
     const settledRun = await runStatusWatch(['requested', 'consumed', 'healthy', 'settled']);
     check('status flow: requested -> consumed -> healthy -> settled ends in settled (the only reload)',
@@ -398,6 +411,28 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       !healthyOnlyRun.error && healthyOnlyRun.done.length === 1 && healthyOnlyRun.done[0] === 'degraded'
       && healthyOnlyRun.updates.indexOf('healthy') !== -1,
       JSON.stringify({ done: healthyOnlyRun.done.slice(0, 3), updates: healthyOnlyRun.updates.slice(0, 6), at: healthyOnlyRun.at, error: healthyOnlyRun.error }));
+    // watchRestart must carry the settle SOURCE to the row: the row words the
+    // outcome from it, so losing it would silently turn every timeout into "done".
+    async function runSettledByWatch(settledBy) {
+      let at = 0; const queue = []; const done = [];
+      const state = { nonce: 'n2', started: 0, timeoutMs: 600000 };
+      t.watchRestart(state, {
+        now: () => at,
+        setTimeout: (fn) => { queue.push(fn); },
+        fetch: () => Promise.resolve({ json: () => Promise.resolve({ ok: true, phase: 'settled', settledBy }) }),
+        onUpdate: () => {},
+        onDone: (o) => done.push(o),
+      });
+      const first = queue.shift(); at += 1000; first();
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+      return { done: done.slice(), settledBy: state.settledBy };
+    }
+    const byToken = await runSettledByWatch('token');
+    const byTimeout = await runSettledByWatch('timeout');
+    check('watchRestart carries settledBy through to the row (so the wording can differ)',
+      byToken.done[0] === 'settled' && byToken.settledBy === 'token'
+      && byTimeout.done[0] === 'settled' && byTimeout.settledBy === 'timeout',
+      JSON.stringify({ byToken, byTimeout }));
     const failedRun = await runStatusWatch(['failed']);
     check('status flow: failed ends in failed (no reload)', !failedRun.error && failedRun.done[0] === 'failed',
       JSON.stringify({ done: failedRun.done.slice(0, 3), error: failedRun.error }));
@@ -454,6 +489,30 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     fs.writeFileSync(portFile, String(PORT), 'utf8');
     const pageScript = (uiRes.body.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || '';
 
+    // ---- the two copies of the outcome logic must stay in step ------------
+    // They are duplicated code (client bundle vs. inline page script) and were
+    // kept in sync by comments only. Pin what a one-sided edit would silently
+    // change: the shared wording, the settle grace and "never reload on healthy".
+    const SHARED_COPY = [
+      '重启完成，正在刷新页面…',
+      '已重启；插件可能仍在加载（超出等待上限），正在刷新页面…',
+      '已等待 60 秒仍未收到插件就绪信号',
+      '重启完成，正在等待插件就绪…',
+    ];
+    check('client and control page share the outcome wording (no one-sided edit)',
+      SHARED_COPY.every((text) => clientSrc.indexOf(text) !== -1 && pageScript.indexOf(text) !== -1),
+      'missing in ' + SHARED_COPY.filter((text) => clientSrc.indexOf(text) === -1 || pageScript.indexOf(text) === -1)
+        .map((text) => JSON.stringify(text) + (clientSrc.indexOf(text) === -1 ? '(client)' : '(page)')).join(' | '));
+    check('both copies use the same settle grace and neither reloads on healthy',
+      typeof t.SETTLE_GRACE_MS === 'number' && t.SETTLE_GRACE_MS === 60000
+      && /SETTLE_GRACE_MS\s*=\s*60000/.test(pageScript)
+      && /SETTLE_GRACE_MS\s*=\s*60\s*\*\s*1000/.test(clientSrc)
+      && !/phase === ['"]healthy['"][^}]{0,80}reload:\s*true/.test(clientSrc)
+      && !/phase === ['"]healthy['"][^}]{0,80}reload:\s*true/.test(pageScript),
+      'grace=' + t.SETTLE_GRACE_MS
+      + ' page=' + /SETTLE_GRACE_MS\s*=\s*60000/.test(pageScript)
+      + ' client=' + /SETTLE_GRACE_MS\s*=\s*60\s*\*\s*1000/.test(clientSrc));
+
     function makeElement() {
       return { textContent: '', disabled: false, listeners: {}, addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); } };
     }
@@ -482,7 +541,9 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
             }
             const phase = pageOpts.phases[Math.min(statusIndex, pageOpts.phases.length - 1)];
             statusIndex += 1;
-            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, phase }) });
+            const body = { ok: true, phase };
+            if (pageOpts.settledBy) body.settledBy = pageOpts.settledBy;
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
           }
           return Promise.reject(new Error('unexpected fetch ' + url));
         },
@@ -532,6 +593,18 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
         polls: healthyOnlyPage.calls.filter((c) => c.url.indexOf('/dsh-daemon/restart-status') === 0).length,
         msg: healthyOnlyPage.elements.msg.textContent,
       }));
+    // A settle that only happened because the bounded auth wait expired must not
+    // be displayed as "done" — the page still reloads (never hang) but says so.
+    const timeoutSettledPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-timeout-settle', pollTimeoutMs: 600000 },
+      phases: ['requested', 'consumed', 'healthy', 'settled'], settledBy: 'timeout', confirms: [true],
+    });
+    check('page: settledBy=timeout reloads but says the plugins may still be loading (not "done")',
+      !timeoutSettledPage.error && timeoutSettledPage.reloads === 1
+      && timeoutSettledPage.elements.msg.textContent.indexOf('可能仍在加载') !== -1
+      && timeoutSettledPage.elements.msg.textContent.indexOf('重启完成') === -1,
+      JSON.stringify({ reloads: timeoutSettledPage.reloads, msg: timeoutSettledPage.elements.msg.textContent }));
     const failedPage = await runPage({
       activity: { agentsRunning: 0, jobsRunning: 0 },
       post: { ok: true, nonce: 'page-fail', pollTimeoutMs: 600000 },
@@ -654,6 +727,30 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
     check('a stale lock (>120s) is allowed through', res.statusCode === 202, res.body);
     await waitForRecord(JSON.parse(res.body).nonce, 3000);
+
+    // ---- `healthy` is IN FLIGHT, `settled` is finished -------------------
+    // The readiness gate keeps the record on `healthy` for up to the watchdog's
+    // bounded auth wait (~20s), so the in-progress guard must cover it too:
+    // accepting a second press there either kills a GUI that is seconds from
+    // ready (>=15s) or writes `skipped` while the first caller sees a nonce
+    // mismatch (<15s) — and then NEITHER page reloads.
+    removeState(); clearMarker();
+    fs.writeFileSync(statusFile, JSON.stringify({
+      nonce: 'inflight', phase: 'healthy', at: new Date().toISOString(), port: PORT, gen: Date.now(),
+    }), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('phase healthy counts as in progress: 409 + remaining time, no request file',
+      res.statusCode === 409 && /in progress/.test(String(body.error)) && /healthy/.test(String(body.error))
+      && body.retryAfterMs > 0 && !fs.existsSync(requestFile) && !fs.existsSync(lockFile),
+      res.body);
+    removeState(); clearMarker();
+    fs.writeFileSync(statusFile, JSON.stringify({
+      nonce: 'done', phase: 'settled', settledBy: 'token', at: new Date().toISOString(), port: PORT,
+    }), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('a settled record does not block the next press', res.statusCode === 202, res.body);
+    await waitForRecord(JSON.parse(res.body || '{}').nonce, 6000);
 
     // ---- the poll window derives from the CONFIGURED startup grace --------
     removeState(); clearMarker();

@@ -369,7 +369,8 @@ function reap() {
     const sawHealthy1 = await waitFor(() => phaseIs('settle1', 'healthy'), 25000);
     const sawSettled1 = await waitFor(() => phaseIs('settle1', 'settled'), 25000);
     check('status climbs healthy -> settled when this generation\'s auth token appears',
-      sawHealthy1 && sawSettled1 && Number((readJson(statusFile) || {}).gen) > 0,
+      sawHealthy1 && sawSettled1 && Number((readJson(statusFile) || {}).gen) > 0
+      && (readJson(statusFile) || {}).settledBy === 'token',
       'healthy=' + sawHealthy1 + ' settled=' + sawSettled1 + ' status=' + JSON.stringify(readJson(statusFile)));
 
     // No token is coming (dsh older than DSH_TOKEN_AUTH_MIN, or a token line
@@ -382,23 +383,44 @@ function reap() {
     const healthyAt2 = Date.now();
     const sawSettled2 = await waitFor(() => phaseIs('settle2', 'settled'), 25000);
     const waitedMs2 = Date.now() - healthyAt2;
-    check('without a token the record still reaches settled after the bounded auth wait',
-      sawHealthy2 && sawSettled2 && waitedMs2 >= 3000 && waitedMs2 <= 15000,
+    check('without a token the record settles as settledBy=timeout after the bounded auth wait',
+      sawHealthy2 && sawSettled2 && waitedMs2 >= 3000 && waitedMs2 <= 15000
+      && (readJson(statusFile) || {}).settledBy === 'timeout',
       'healthy=' + sawHealthy2 + ' settled=' + sawSettled2 + ' waitedMs=' + waitedMs2
       + ' status=' + JSON.stringify(readJson(statusFile)));
 
     // A newer press owns the status file: this flow's settle attempt must not
-    // advance it. Paired with the positive control above, so an implementation
-    // that "never writes settled" cannot pass both halves.
+    // advance it. The fixture must stay on the SAME rung (healthy) and the SAME
+    // generation, otherwise the phase/gen checks alone would refuse it and the
+    // nonce guard would never be exercised.
     armRestart('settle3');
     const sawHealthy3 = await waitFor(() => phaseIs('settle3', 'healthy'), 25000);
-    fs.writeFileSync(statusFile,
-      JSON.stringify({ nonce: 'newpress', phase: 'requested', at: new Date().toISOString(), port: PORT, source: 'test' }), 'utf8');
+    const gen3 = (readJson(statusFile) || {}).gen;
+    fs.writeFileSync(statusFile, JSON.stringify({
+      nonce: 'newpress', phase: 'healthy', gen: gen3, at: new Date().toISOString(), port: PORT, source: 'test',
+    }), 'utf8');
     await sleep(9000);
     const afterThird = readJson(statusFile);
     check('a newer press\'s record is never advanced by the older flow',
-      sawHealthy3 && !!afterThird && afterThird.nonce === 'newpress' && afterThird.phase === 'requested',
-      'healthy=' + sawHealthy3 + ' status=' + JSON.stringify(afterThird));
+      sawHealthy3 && !!afterThird && afterThird.nonce === 'newpress' && afterThird.phase === 'healthy'
+      && !afterThird.settledBy,
+      'healthy=' + sawHealthy3 + ' gen=' + gen3 + ' status=' + JSON.stringify(afterThird));
+
+    // Generation guard (the one that a newer LAUNCH must trip): the flow settled
+    // `healthy` for generation G; a self-heal relaunch mints G'. Settling then
+    // would speak for a process this flow never watched, so the record must stay
+    // on `healthy` — which is exactly the record the page degrades on after 60s
+    // (test/restart-entry.test.js drives that path), never a fake success.
+    armRestart('settle4');
+    const sawHealthy4 = await waitFor(() => phaseIs('settle4', 'healthy'), 25000);
+    const gen4 = (readJson(statusFile) || {}).gen;
+    fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 120000), 'utf8');
+    await sleep(9000);
+    const afterFourth = readJson(statusFile);
+    check('a generation change under the flow is not settled (record stays healthy)',
+      sawHealthy4 && !!afterFourth && afterFourth.nonce === 'settle4' && afterFourth.phase === 'healthy'
+      && !afterFourth.settledBy && String(afterFourth.gen) === String(gen4),
+      'healthy=' + sawHealthy4 + ' gen=' + gen4 + ' status=' + JSON.stringify(afterFourth));
     try { fs.unlinkSync(tokenSuppressFile); } catch (e) { /* absent */ }
     fs.writeFileSync(tokenDelayFile, '100', 'utf8');
 
