@@ -211,7 +211,7 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('status writes are atomic on both sides (tmp + rename)',
       src.indexOf('writeRestartStatusAtomic') !== -1 && src.indexOf('writeRestartStatusFile') !== -1);
     check('the poll window reuses readPersistedSettings (salvage), not a raw config parse',
-      src.indexOf('const persisted = await readPersistedSettings(p)') !== -1
+      /async function effectiveStartupGraceMs\(p\)[\s\S]{0,700}readPersistedSettings\(p\)/.test(src)
       && src.indexOf('settings.startupGraceMs') !== -1);
     check('status uses the same effective grace as the restart route',
       src.indexOf('const graceMs = await effectiveStartupGraceMs(p)') !== -1
