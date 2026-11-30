@@ -28,7 +28,12 @@ const dshHome = path.join(tmp, 'data1', '.dsh');       // 与 $HOME 无关的绝
 const daemonDir = path.join(dshHome, 'daemon');
 const watchdogInDshHome = path.join(daemonDir, 'watchdog.js');
 const watchdogInHome = path.join(home, '.dsh', 'daemon', 'watchdog.js');
-const PORT = 3097;
+// Resolved at the start of main() (test/lib/port.js): 3097 when it is free, an
+// ephemeral port when this machine already has something there (a leftover run,
+// another suite). Hard-coding it made concurrent runs collide with EADDRINUSE.
+const { pickPort } = require('./lib/port');
+let PORT = 0;
+const PORT_HINT = 3097;
 // 假 dsh CLI：CI 里没有真 dsh，install 会因 `dsh CLI not found on PATH` 直接失败
 // （本地能过只是因为开发机 PATH 里有 dsh —— 这正是这条用例第一版在 CI 挂掉的原因）。
 // 用一个符合真实布局的假包（lib/bin.js + package.json 带 version）走 DSH_DAEMON_DSH_BIN 覆盖：
@@ -118,6 +123,7 @@ function killSpawned() {
 
 (async () => {
   try {
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home,
       DSH_HOME: dshHome,

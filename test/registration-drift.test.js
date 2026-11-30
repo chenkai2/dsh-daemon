@@ -35,7 +35,12 @@ fs.writeFileSync(path.join(fakeDsh, 'package.json'),
   JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.4' }, null, 2), 'utf8');
 const IS_MAC = process.platform === 'darwin';
 const TRUSTED = 'chenkai2-dsh.e.weibo.com';
-const PORT = 3099;
+// Resolved at the start of main() (test/lib/port.js): 3099 when it is free, an
+// ephemeral port when this machine already has something there (a leftover run,
+// another suite). Hard-coding it made concurrent runs collide with EADDRINUSE.
+const { pickPort } = require('./lib/port');
+let PORT = 0;
+const PORT_HINT = 3099;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -112,6 +117,7 @@ function killSpawned() {
 
 (async () => {
   try {
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home, DSH_HOME: dshHome, DSH_DAEMON_NO_SYSTEM: '1',
       DSH_DAEMON_CLI_DIR: path.join(tmp, 'bin'), DSH_DAEMON_AUTOREGEN: '0',
@@ -173,6 +179,63 @@ function killSpawned() {
 
     const healed = execFileSync('node', [watchdogJs, '--status'], { encoding: 'utf8' });
     check('F3 自愈后 status 不再报 stale', !/Registration:\s*❌\s*stale/.test(healed));
+
+    // F6 (issue #13, item 2): ProgramArguments[0] is the node binary. A
+    // `brew upgrade node` deletes the Cellar path older installs baked there;
+    // the drift check used to look only at the watchdog path, so launchd was
+    // left pointing at a node that no longer exists.
+    const deadNode = path.join(tmp, 'Cellar', 'node', '0.0.0', 'bin', 'node');
+    fs.writeFileSync(plist,
+      fs.readFileSync(plist, 'utf8')
+        .replace(/(<key>ProgramArguments<\/key>\s*<array>\s*<string>)[^<]*/, '$1' + deadNode),
+      'utf8');
+    check('F6 前提：plist 的 node 路径被改成不存在的路径',
+      fs.readFileSync(plist, 'utf8').indexOf(deadNode) !== -1);
+    process.env.DSH_DAEMON_AUTOREGEN = '1';
+    await plugin.apply(makeCtx([]));                          // boot hook: node-path drift
+    const nodeHealed = await waitFor(
+      () => fs.readFileSync(plist, 'utf8').indexOf(deadNode) === -1, 10000);
+    check('F6 启动自愈把失效的 node 路径换回当前 node', nodeHealed,
+      fs.readFileSync(plist, 'utf8').split('\n').slice(4, 10).join(' | '));
+    check('F6 自愈日志记录 node path gone',
+      (fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '').indexOf('node path gone') !== -1);
+
+    // F7 (S3): a pre-0.1.36 plist has no PATH. It is deliberately NOT drift
+    // (rewriting could clobber a hand-edited registration), but it must be
+    // visible once instead of silently staying broken.
+    fs.writeFileSync(plist,
+      fs.readFileSync(plist, 'utf8')
+        .replace(/\n[ \t]*<key>PATH<\/key>\s*\n[ \t]*<string>[^<]*<\/string>/, ''),
+      'utf8');
+    check('F7 前提：plist 已去掉 PATH', fs.readFileSync(plist, 'utf8').indexOf('<key>PATH</key>') === -1);
+    const noPathPlist = fs.readFileSync(plist, 'utf8');
+    const advisoryCount = () => {
+      const text = fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '';
+      return (text.match(/registration lacks PATH \(pre-0\.1\.36\)/g) || []).length;
+    };
+    const advisoryBefore = advisoryCount();
+    await plugin.apply(makeCtx([]));                          // config current, plist lacks PATH
+    const advised = await waitFor(() => advisoryCount() > advisoryBefore, 10000);
+    check('F7 缺 PATH 时提示重装且不改写注册', advised && fs.readFileSync(plist, 'utf8') === noPathPlist,
+      fs.readFileSync(plist, 'utf8').indexOf('<key>PATH</key>') !== -1 ? 'plist was rewritten' : 'no advisory');
+    await plugin.apply(makeCtx([]));
+    await sleep(600);
+    check('F7 advisory 只记一次', advisoryCount() === advisoryBefore + 1,
+      'count=' + advisoryCount());
+
+    // S3 follow-up: restoring PATH re-arms the advisory; removing it again must
+    // speak again (the marker is cleared while PATH is present).
+    const withPath = noPathPlist.replace('</dict>\n</plist>',
+      '  <key>PATH</key>\n  <string>/usr/bin:/bin</string>\n</dict>\n</plist>');
+    fs.writeFileSync(plist, withPath, 'utf8');
+    await plugin.apply(makeCtx([]));
+    const markerGone = await waitFor(
+      () => !fs.existsSync(path.join(daemonDir, '.daemon-path-advisory')), 10000);
+    check('F7 PATH 恢复后清除 advisory 标记', markerGone);
+    fs.writeFileSync(plist, noPathPlist, 'utf8');
+    await plugin.apply(makeCtx([]));
+    const readvised = await waitFor(() => advisoryCount() === advisoryBefore + 2, 10000);
+    check('F7 PATH 再次缺失时重新提示', readvised, 'count=' + advisoryCount());
     } else {
       console.log('  [skip] F3/F2 注册自愈（仅 macOS：断言对象是 LaunchAgent plist）');
     }

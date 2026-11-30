@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.36 | **0.1.x and 0.2.x** | Fixes all five macOS-hardening items of issue #13: ① `discover()` fallbacks (request body / process env `DSH_DAEMON_DSH_BIN`, `~/.local/bin/dsh`, **the running dsh**, `~/.local/lib`, `dirname(execPath)/../lib`, `npm root -g`) and the silent catches now log; ② Homebrew `Cellar/node/<ver>` is replaced by the stable `<prefix>/bin/node`, the CLI no longer lands in Cellar, and a dead `ProgramArguments[0]` counts as registration drift and self-heals; ③ pnpm is resolved to an absolute path at install time (with a `corepack pnpm` fallback) and `PATH` is written into the plist/unit; no package manager records `no-package-manager` once; ④ install settings persist to `<dshHome>/daemon/config.json` (resolved booleans/ms) and the upgrade regenerate merges `override > env > config.json > default`, so `download` no longer silently reverts to `restart`; ⑤ reinstall no longer clears `.daemon-stopped` — only `start` and `uninstall` do. **Existing installs need `dsh_daemon_reinstall` to get the new plist PATH/node and config.json** |
 | 0.1.35 | **0.1.x and 0.2.x** | The healthy line in `status` / `dsh_daemon_status` now carries **uptime**: `Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`. It comes from this generation's `WEB_STARTED` (reset by every launch and by adoption, so its age is the process age); when the file is missing (older installs) the suffix is omitted rather than invented. Both surfaces share one `formatUptime()` and pick two units (`d`/`h`/`m`/`s`) |
 | 0.1.34 | **0.1.x and 0.2.x** | Fixes issue #9 "an upgrade regenerates the config without reusing the install port, causing endless restarts": after a package upgrade the plugin regenerates `watchdog.js` from `GEN_VERSION`, and that path forwarded the `DEFAULT_PORT` (3080) placeholder to `discover()` — where **an explicit portArg outranks every other source** (`ctx.webServer.port`, `DSH_WEB_PORT`, the default). The generated script was therefore written with `const PORT = 3080` and `.daemon-port` was overwritten too. Anyone installed on a non-default port got a watchdog watching a port nothing served: permanently "unhealthy", restarting forever. Regeneration now reuses the `.daemon-port` written at install time, and only when that file is missing/unreadable (older installs) does it let `discover()` infer the live port instead of guessing 3080. **Installs that already hit this need an explicit `dsh_daemon_reinstall port=<yours>`** |
 | 0.1.33 | **0.1.x and 0.2.x** | Fixes "home resolution trusted the shell only ⇒ under dsh's managed shell `DSH_HOME` was lost and the watchdog was written into `$HOME/.dsh`": both `discover()` and `homeAndDshHome()` reverse-looked the home with `echo ${DSH_HOME:-$HOME/.dsh}`, but that shell is hosted by dsh's shell tool and does not guarantee the plugin process's env — reproduced inside `docker build`. Home resolution now prefers the process env (see the Chinese changelog for the full write-up) |
@@ -282,7 +283,7 @@ into the generated watchdog script:
 | --- | --- | --- |
 | `DSH_DAEMON_AUTO_UPDATE` | `1` | `0` disables the checks |
 | `DSH_DAEMON_UPDATE_INTERVAL` | `6h` | check interval (`ms`/`s`/`m`/`h`/`d`) |
-| `DSH_DAEMON_UPDATE_MODE` | `restart` | `restart` or `download` |
+| `DSH_DAEMON_UPDATE_MODE` | `restart` | `restart` or `download`; written to `config.json` at install/reinstall, and the upgrade regenerate no longer reverts it (v0.1.36) |
 | `DSH_DAEMON_QUIET_WINDOW` | `5m` | idle time required before a restart-mode restart |
 | `DSH_DAEMON_DEFER_MAX` | `15m` | max wait for the activity endpoint before restarting anyway |
 | `DSH_DAEMON_NPM_REGISTRY` | `https://registry.npmjs.org` | registry used for checks and pnpm update |
@@ -295,10 +296,27 @@ into the generated watchdog script:
 | `DSH_DAEMON_TRUSTED_HOST` | unset | Reverse-proxy deployments: the host (comma-separated list) is captured at install/reinstall time and embedded into the generated watchdog so `dsh web` is launched with `--trusted-host`; without it dsh's `/api` trust fence answers 403 for the public Host. It is embedded because the plugin's own nohup-started watchdog never sees the plist/unit environment |
 | `DSH_DAEMON_ALLOW_EPHEMERAL_HOME` | unset | `1` allows registering against a temporary `DSH_HOME` (`/tmp`, `/var/folders`); by default the canonical `~/.dsh` is used instead, so cleaning a temp dir can no longer leave the LaunchAgent/systemd registration permanently broken (test runs with `DSH_DAEMON_NO_SYSTEM=1` are never redirected) |
 | `DSH_DAEMON_TRUSTED_HOST` | unset | comma-separated `--trusted-host` list (e.g. `dsh.example.com,192.168.5.5:8080`). When dsh web is reached through a reverse proxy (nginx) the Host header is the public hostname and the /api browser-trust fence would reject it with 403 — set this to make dsh web trust those Hosts |
+| `DSH_DAEMON_DSH_BIN` | auto-detected | dsh CLI entry (`.../@deepseek-ai/dsh/lib/bin.js` or the `dsh` on PATH). Since v0.1.36 an override in the install command **body** also applies (a GUI-launched web process cannot change its own env), and auto-detection gained the running dsh, `~/.local/bin`, `~/.local/lib`, `dirname(execPath)/../lib` and more fallbacks |
 
 > The auto-update logic lives in the generated `watchdog.js`; after upgrading
 > to a version with new update logic, run `dsh_daemon_reinstall` once to
 > regenerate it.
+>
+> **Settings persistence and pnpm (v0.1.36)**: the resolved install settings are
+> written to `~/.dsh/daemon/config.json` and merged as "explicit request override (key present, even empty) >
+> process env > `config.json` > default". `DSH_DAEMON_NO_SYSTEM`,
+> `ALLOW_EPHEMERAL_HOME`, `CLI_DIR`, `AUTOREGEN`, `TEST_HOOK` and `AUTH_WAIT`
+> are operational switches and are **never** persisted. To reset a persisted
+> setting, pass it explicitly empty (e.g. `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`); omitting it keeps
+> inheriting.
+> `config.json` may contain registry credentials; on POSIX it is always written `0600` (the atomic replace keeps
+> that mode).
+> pnpm is resolved to an
+> absolute path at install time (`corepack pnpm` as the last fallback) and the
+> service PATH is written into the plist/unit; when nothing exists, one
+> `no-package-manager` record is written instead of a `pnpm ENOENT` + version
+> mismatch every 6h. **No `npm install` fallback**: it would change
+> profile/lockfile semantics.
 
 ---
 
@@ -324,10 +342,138 @@ node test/startup-grace.test.js                 # startup grace: slow boot survi
 node test/restart-loop.test.js                  # adoption of an unmanaged listener + slow /health is tolerated
 node test/update-gate.test.js                   # dsh compatibility range gate + classified check failures
 node test/logs-command.test.js                  # 10s tick default + dsh-daemon logs / failure-path details pointer
+node test/dsh-discovery-fallback.test.js        # user-prefix dsh fallbacks + request-body override
+node test/node-path-stability.test.js           # Homebrew Cellar node → stable symlink / CLI target
+node test/pnpm-resolution.test.js               # pnpm/corepack resolution + PATH + no-package-manager
+node test/config-persistence.test.js            # config.json precedence / upgrade regenerate / switches excluded
+node test/stop-marker.test.js                   # stop marker survives reinstall; start/uninstall clear it
+node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + spaced paths + PATH advisory
 ```
 
 The harness runs the real plugin code with real bash/fs and invokes the tool
 for real.
+
+### Running the tests (`test/run-suite.js`)
+
+```bash
+npm test                                      # full: harness first, then every test/*.test.js
+npm run test:ci                               # CI / publish gate: skips startup-grace, restart-loop, update-gate, harness
+node test/run-suite.js --list                 # print the plan, run nothing (both modes)
+node test/run-suite.js --ci --only web-auth   # only files whose path contains that string
+node test/run-suite.js --timeout 600000       # per-file timeout, 15 min by default
+```
+
+**Why not an `&&` chain.** `test` / `test:ci` used to be two long
+`node a.test.js && node b.test.js && …` commands. `&&` stops at the **first**
+failing (or flaky) file, so every later file silently never ran — the log looked
+like a full run while a PR's own new tests had not executed at all (that happened
+in this repo's review rounds: one `web-auth-refresh` flake meant `restart-entry`,
+`health-route-auth` and `pluginless-health` never ran). `.github/workflows/publish.yml`
+runs exactly that command, so one flake became one red release.
+
+`test/run-suite.js` gives each file **its own child process**, prints a per-file
+`PASS` / `FAIL (exit N)` / `TIMEOUT` banner, **keeps going after a failure**, and
+ends with a (file, duration, result) summary that exits non-zero if anything
+failed. The per-file timeout (15 min by default, `--timeout`) kills the whole
+process **group**, so a watchdog / `dsh web` the test spawned is not left behind.
+
+**Adding a test file needs no script edit**: drop `test/<name>.test.js` into
+`test/` and it is discovered (`*.test.js`, sorted; `test/harness.js` is the
+special first step in full mode). The only per-mode difference is one skip table
+at the top of the runner, every entry with its reason — `--list` prints them.
+
+**Ports are no longer hard-coded.** `pickPort(preferred)` in `test/lib/port.js`
+uses the old number when it is free and otherwise asks the kernel for an
+ephemeral port before handing it to the test's child process. Two suites can
+therefore run on one machine **without colliding** — which makes the external
+global lock an optional "do not fight over CPU" courtesy instead of a
+correctness requirement.
+
+The runner is covered too (`test/runner-self.test.js`, part of both modes): it
+builds throw-away pass/fail/crash/hang fixtures and asserts that later files
+still run, that the counts and exit code are right, that a hang is reported as
+`TIMEOUT`, and that `--list` runs nothing.
+### v0.1.36 — macOS/Homebrew resilience, persisted install settings, stop marker (issue #13)
+
+**Symptom** (issue #13, macOS + Homebrew node 26 + dsh 0.2.x): after `brew upgrade node` the LaunchAgent pointed at
+the deleted `/opt/homebrew/Cellar/node/<ver>/bin/node`; under launchd every 6 h logged
+`pnpm spawn failed: spawn pnpm ENOENT` plus `update FAILED: … version mismatch`; a user-prefix install
+(`npm i -g --prefix ~/.local`) was not found; `download` mode reverted to `restart` after a plugin upgrade; and a
+reinstall after `dsh_daemon_stop` silently resumed monitoring.
+
+1. **dsh CLI discovery** — `discover(portArg, envOverrides)` now tries: request-body `DSH_DAEMON_DSH_BIN` → process
+   env → `command -v dsh` → `~/.local/bin/dsh` → **the running dsh** (realpath `process.argv[1]`, walk up at most
+   three parents for a `package.json` with `name === '@deepseek-ai/dsh'`, then its `lib/bin.js`; `require.main` is
+   unusable because the dynamic plugin runs inside a `new Function` sandbox) → `~/.local/lib/node_modules/...` →
+   `dirname(process.execPath)/../lib/...` → `npm root -g`. Every candidate is `existsFile`-checked; the winner still
+   goes through the realpath/shim resolution, and `dshShim` stays the pre-realpath value. The empty catches in the
+   boot hook became `[plugin] discovery failed: … — drift repair skipped` / `registration repair failed: …` lines.
+2. **Homebrew node** — new pure `stableNodePath(real, exists)`: a realpath under `<prefix>/Cellar/` prefers
+   `<prefix>/bin/node`, then `<prefix>/opt/node/bin/node`, and keeps the Cellar path only when neither exists.
+   `cliWrapperPath` returns `~/.local/bin/dsh-daemon` for a Cellar node. Registration repair now parses the
+   **registered node path** (mac plist `ProgramArguments[0]`, linux `ExecStart`) and treats a missing path as drift,
+   rewriting it and logging `repaired stale LaunchAgent (node path gone: …)`. A pre-0.1.36 registration without
+   `PATH` is deliberately NOT rewritten (that could clobber a hand-edited unit), but it gets one
+   `registration lacks PATH (pre-0.1.36); run dsh_daemon_reinstall` advisory per registration state.
+3. **pnpm** — resolved at install time (node dir → Cellar prefix → `~/.local/bin` → `~/Library/pnpm` →
+   `/opt/homebrew/bin` → `/usr/local/bin` → `command -v pnpm` → `command -v corepack`) and baked as
+   `const PNPM_BIN`. At runtime the watchdog retries the same candidates plus a `PATH` scan and `corepack pnpm`;
+   the plist `EnvironmentVariables` and the systemd `Environment=` carry a deduped `PATH` (node dir,
+   `/opt/homebrew/bin`, `~/.local/bin`, `~/Library/pnpm`, `/usr/local/bin`, `/usr/bin`, **`/usr/sbin`, `/sbin`**,
+   `/bin`) — launchd REPLACES its default PATH and macOS `lsof` lives only in `/usr/sbin`, so omitting them makes
+   stop/restart/adoption fail silently. With no package manager
+   it records `no-package-manager` once (`.daemon-no-pm`) and stays quiet instead of faking a version mismatch
+   every 6 h.
+4. **Persisted settings** — the resolved values go to `<dshHome>/daemon/config.json` (`version: 1` + `updatedAt` +
+   `settings`, booleans/ms, never raw strings; written atomically via temp + rename, with a pid+random tmp name and
+   POSIX `chmod 600` before the rename so a registry credential cannot be read by other users or two writers
+   collide on one staging file). Precedence is "explicit
+   request override > process env > `config.json` > default": a KEY present in the request body (even empty)
+   is an explicit value, and an empty one clears/reverts it — so `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`
+   actually clears a persisted trusted host. When the file is absent **or corrupt** the first regenerate salvages
+   the old constants from `watchdog.js` and logs
+   `settings salvaged from existing watchdog (config.json missing|corrupt)` (a corrupt record no longer silently
+   falls back to defaults). A
+   changed value logs `[plugin] setting updateMode: download -> restart` with URL userinfo redacted (`//***@`).
+   Built-in defaults are used only when the old watchdog yields nothing to salvage, and it never throws out of the
+   boot hook.
+5. **Stop marker** — `doInstall()` no longer removes `.daemon-stopped`; `doUninstall(purge)` deletes it (and
+   `config.json`) for a real `uninstall` and now DEFAULTS to purge=true (a forgotten argument must not mean
+   "uninstalled but kept everything"), while `reinstall` passes purge=false. After a reinstall the output
+   says `⏸ monitoring stays paused (.daemon-stopped kept) — run dsh_daemon_start to resume`.
+
+**Regression tests** (all in `test:ci`, verified red→green): `dsh-discovery-fallback` (no dsh on PATH + a
+`~/.local/lib` fake package; request-body override), `node-path-stability` (Cellar → stable, plist arg0, CLI target;
+`registration-drift` gained F6: a deleted plist node path is repaired on boot), `pnpm-resolution` (precedence, PATH,
+corepack, single no-package-manager record), `config-persistence` (`download`/`1m` survive an env-less regenerate,
+change log, excluded switches not persisted), `stop-marker` (stop → reinstall keeps → start clears → uninstall
+purges; a bare `doUninstall()` purges), `registration-drift-linux` (Linux `ExecStart` node-gone drift, quoted
+and backslash-escaped node paths with spaces, one PATH advisory).
+
+**Review round-1 fixes**
+
+- **B1**: `servicePath` now includes `/usr/sbin` and `/sbin` (launchd replaces its default PATH; macOS `lsof`
+  lives only in `/usr/sbin`, and `listenerPid()`/`killByPort()` plus the supervised web's shell tool need it).
+- **S1**: salvaging settings because `config.json` is missing now logs a line instead of looking like a silent reset.
+- **S2**: override semantics distinguish "key present (even empty)" from "key absent"; an empty value clears a
+  persisted trustedHost/registry, absence still inherits env → config. Reset example:
+  `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`.
+- **S3**: a registration without `PATH` is not rewritten but gets one advisory.
+- **S4**: new Linux drift test covering `ExecStart` parsing, a deleted node, and the advisory.
+- **S5**: `doUninstall()` defaults to `purge=true`; only reinstall passes false.
+- **S6**: `config.json` is replaced atomically (temp + rename).
+- **S7**: setting-change logs redact URL userinfo.
+- Also: `ExecStart` parsing handles quoted/backslash-escaped spaces (no more per-boot rewrite), systemd
+  `Environment=`/`ExecStart=` quote paths with spaces and escape `%` as `%%` (systemd specifier), a paused install
+  no longer claims it will auto-start, `findOnPath` checks the executable bit (`X_OK`), `stableNodePath` is a no-op
+  for Windows-shaped paths (never drops `.exe`), and restoring PATH clears the advisory marker so a later removal
+  warns again.
+
+> **Upgrade action**: an existing install still has the old node path and no `PATH` in its plist/unit, and
+> `config.json` is only written by install/reinstall (or by the first boot after the upgrade, salvaged from the old
+> script). Run `dsh_daemon_reinstall` (or `dsh-daemon reinstall`) once to get the stable node path, the service
+> PATH and the new pnpm logic. A machine that was manually stopped **stays paused** after the reinstall until
+> `dsh_daemon_start` is run.
 
 ### v0.1.35 — uptime on the healthy line
 
