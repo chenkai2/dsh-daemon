@@ -270,9 +270,10 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.37 ships 
   script only calls the same-origin `/health` and `/dsh-daemon/restart`.
 
 > Requires dsh's `webServer.register` (0.1.x / 0.2.x). On builds older than
-> `dsh-v0.2.2-rc.3` (no `WebAuthPolicy`) the `auth` declaration is ignored but the routes and
-> the control page still work; the client row only appears on dsh builds that support
-> `dsh.client`.
+> `dsh-v0.2.2-rc.3` (no `WebAuthPolicy`) the `auth` declaration is ignored, leaving the strict
+> same-origin comparison as the only guard — the same trust model `/dsh-daemon/command` already
+> has (a process that can reach the loopback port can run `dsh-daemon restart` anyway). The
+> client row only appears on dsh builds that support `dsh.client`.
 
 ### State files (`$DSH_HOME/daemon/`, `$DSH_HOME` defaults to `~/.dsh`)
 

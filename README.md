@@ -220,8 +220,9 @@ dsh-daemon logs — dsh web startup diagnostics
   `/dsh-daemon/restart`。
 
 > 需要 dsh 暴露 `webServer.register`（0.1.x / 0.2.x 均可用）。在 dsh < `0.2.2-rc.3` 这类没有
-> `WebAuthPolicy` 的构建上，`auth` 声明会被忽略，但路由与控制页仍可用；client row 只在支持
-> `dsh.client` 的 dsh 上出现。
+> `WebAuthPolicy` 的构建上，`auth` 声明会被忽略，此时唯一守卫是严格同源比较；这与
+> `/dsh-daemon/command` 的现有信任模型一致（能访问本机端口的进程本来就能执行
+> `dsh-daemon restart`）。client row 只在支持 `dsh.client` 的 dsh 上出现。
 
 ### 状态文件（`$DSH_HOME/daemon/`，`$DSH_HOME` 默认为 `~/.dsh`）
 
