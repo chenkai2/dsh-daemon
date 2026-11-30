@@ -43,6 +43,10 @@
 //   node test/run-suite.js --slowest 5     # summary lists the N slowest files
 //   node test/run-suite.js --dir /tmp/fx   # test-only: discover *.test.js there
 //
+// `--timeout` / `--budget` are local escape hatches and are refused (exit 2)
+// when CI or GITHUB_ACTIONS is set: the publish gate must use the declared
+// budgets, not a flag a commit can quietly widen.
+//
 // Exit code: 0 only when every planned file passed.
 
 const fs = require('node:fs');
@@ -164,6 +168,11 @@ function usage() {
     'Timeout precedence (highest first): --timeout, then --budget, then the',
     'PER_FILE_TIMEOUT_MS table in this file, then the default '
       + DEFAULT_TIMEOUT_MS + ' ms (15 min).',
+    '',
+    '--timeout and --budget are LOCAL escape hatches: under CI (CI or',
+    'GITHUB_ACTIONS set) both are refused with exit 2. The publish gate always',
+    'uses PER_FILE_TIMEOUT_MS; to move a budget, change that table (with a',
+    'reason) and open a PR.',
   ].join('\n');
 }
 
@@ -217,6 +226,63 @@ function parseArgs(argv) {
     } else throw new Error('unknown argument: ' + arg);
   }
   return opts;
+}
+
+// ---------------------------------------------------------------------------
+// Argument / table validation. ALL of it runs before ANY branch (including
+// --list): an override that is silently ignored is worse than one that is
+// refused, because the header prints the budget you asked for and nobody can
+// tell it never applied.
+// ---------------------------------------------------------------------------
+
+// A budget of 0 (or a typo'd `NaN`) times a file out instantly, and a negative
+// one does something even less useful. The table is code, so this is the one
+// place that can check it.
+function validateBudgetTable() {
+  for (const stem of Object.keys(PER_FILE_TIMEOUT_MS)) {
+    const ms = PER_FILE_TIMEOUT_MS[stem];
+    if (!Number.isFinite(ms) || ms <= 0) {
+      throw new Error('PER_FILE_TIMEOUT_MS[' + JSON.stringify(stem) + '] must be a positive '
+        + 'number of ms, got ' + JSON.stringify(ms));
+    }
+  }
+}
+
+// The overrides exist for a human on a loaded laptop. In CI they would let one
+// commit quietly widen every budget (--timeout is the bigger hammer, so gating
+// only --budget would be decoration). Precedent in this repo: prepublishOnly
+// refuses to publish outside GITHUB_ACTIONS.
+function refuseOverridesInCi(opts) {
+  const ci = process.env.CI || process.env.GITHUB_ACTIONS;
+  if (!ci) return;
+  const used = [];
+  if (opts.timeoutMs !== null) used.push('--timeout');
+  if (opts.budgets.size) used.push('--budget');
+  if (!used.length) return;
+  throw new Error(used.join(' and ') + ' refused under CI (CI/GITHUB_ACTIONS is set): '
+    + 'the publish gate runs PER_FILE_TIMEOUT_MS from test/run-suite.js. '
+    + 'Change that table (with the reason) and open a PR instead of widening a budget here.');
+}
+
+// `--budget <stem>=<ms>` must name a file THIS RUN will execute. Two ways to get
+// that wrong, both silent before:
+//   * a typo (`--budget pluginless-healht=…`) — nothing would apply;
+//   * a file the mode/--only filter drops (`--ci --budget harness=…`, where
+//     ci skips the harness step) — nothing would apply either.
+// Both are exit 2: a budget you believe in but that is not in force is how
+// "green locally, red in CI" happens.
+function checkBudgetTargets(plan, opts) {
+  if (!opts.budgets.size) return;
+  const planned = new Set(plan.plannedStems);
+  const unknown = Array.from(opts.budgets.keys()).filter((s) => !planned.has(s));
+  if (!unknown.length) return;
+  const runsNow = plan.plannedStems.length
+    ? plan.plannedStems.join(', ')
+    : '(nothing)';
+  throw new Error('--budget names file(s) this run will not execute: ' + unknown.join(', ')
+    + '\n  planned this run: ' + runsNow
+    + '\n  (mode ' + plan.mode.label + (opts.only ? ', --only ' + JSON.stringify(opts.only) : '')
+    + '; a typo and a filtered-out file look the same here)');
 }
 
 // ---------------------------------------------------------------------------
@@ -294,11 +360,15 @@ function buildPlan(opts) {
     });
   }
 
-  // `stems` lets main() warn about a --budget that matches nothing (a typo'd
-  // `--budget pluginless-healht=…` must not look like it was applied).
+  // Two different sets, deliberately:
+  //   discoveredStems — every file on disk (+ special steps): what the budget
+  //                     TABLE is checked against (a renamed file must warn);
+  //   plannedStems    — what THIS run executes: what --budget is checked
+  //                     against (a budget for a filtered-out file is a no-op).
   return {
     mode, dir, entries, skipped, discovered: names.length,
-    stems: names.map((n) => n.replace(/\.test\.js$/, '')).concat(Object.keys(SPECIAL_STEPS)),
+    discoveredStems: names.map((n) => n.replace(/\.test\.js$/, '')).concat(Object.keys(SPECIAL_STEPS)),
+    plannedStems: entries.map((e) => e.stem).filter(Boolean),
   };
 }
 
@@ -357,7 +427,7 @@ function formatTimeoutPolicy(opts) {
 // a lie. Only meaningful for the repo's own suite (a --dir fixture run has
 // different file names on purpose).
 function warnStaleBudgets(plan) {
-  const known = new Set(plan.stems);
+  const known = new Set(plan.discoveredStems);
   for (const stem of Object.keys(PER_FILE_TIMEOUT_MS)) {
     if (known.has(stem)) continue;
     process.stderr.write('run-suite: warn: per-file budget "' + stem
@@ -477,6 +547,13 @@ function printSummary(results, plan, totalMs, slowestN) {
   lines.push(rule);
   lines.push(' ' + passed + ' passed, ' + failed + ' failed, ' + timedOut + ' timed out'
     + '  (total ' + fmtDuration(totalMs) + ', mode ' + plan.mode.label + ')');
+  // One verdict line that cannot be scanned as green: "0 failed, 1 timed out"
+  // reads like a pass on a quick look, and the exit code is a number nobody
+  // reads in a log.
+  lines.push(' RESULT: ' + (failed || timedOut
+    ? 'NOT GREEN — ' + [failed ? failed + ' failed' : '', timedOut ? timedOut + ' timed out' : '']
+      .filter(Boolean).join(', ') + ' (see below)'
+    : 'OK — ' + passed + ' passed'));
   // The slow tail is what tells the next person whether a budget is stale: if
   // the overridden file is now #3 and something else is #1, the table is wrong.
   if (slowestN > 0 && results.length > 1) {
@@ -486,6 +563,20 @@ function printSummary(results, plan, totalMs, slowestN) {
   }
   if (plan.skipped.length) {
     lines.push(' skipped: ' + plan.skipped.map((s) => path.basename(s.label)).join(', '));
+  }
+  // A file that used more than 60% of its budget is the early warning that the
+  // budget is about to be too small — cheaper to notice here than as a TIMEOUT
+  // on someone else's run. TIMEOUT is excluded: that is already reported.
+  const nearBudget = results
+    .filter((r) => r.status !== 'TIMEOUT' && r.ms / r.entry.timeoutMs > 0.6)
+    .sort((a, b) => (b.ms / b.entry.timeoutMs) - (a.ms / a.entry.timeoutMs));
+  if (nearBudget.length) {
+    lines.push('');
+    lines.push(' using >60% of their budget (a budget that is going stale looks like this):');
+    for (const r of nearBudget) {
+      lines.push('   ' + r.entry.label + ': used ' + Math.round(100 * r.ms / r.entry.timeoutMs)
+        + '% of its ' + fmtDuration(r.entry.timeoutMs) + ' budget (' + r.entry.timeoutSource + ')');
+    }
   }
   // Keep the two outcomes on separate lines: a TIMEOUT means "the file hung or
   // the box was too slow", a FAIL means "the file said no". Lumping them under
@@ -517,6 +608,17 @@ async function main() {
   }
   if (opts.help) { process.stdout.write(usage() + '\n'); return 0; }
 
+  // Validation, in the order a mistake would be made. Deliberately BEFORE the
+  // --list branch below: `--list --budget typo=…` used to print the typo'd
+  // budget as if it were in force and say nothing.
+  try {
+    validateBudgetTable();
+    refuseOverridesInCi(opts);
+  } catch (e) {
+    process.stderr.write('run-suite: ' + e.message + '\n');
+    return 2;
+  }
+
   let plan;
   try {
     plan = buildPlan(opts);
@@ -525,7 +627,21 @@ async function main() {
     return 2;
   }
 
+  try {
+    checkBudgetTargets(plan, opts);
+  } catch (e) {
+    process.stderr.write('run-suite: ' + e.message + '\n');
+    return 2;
+  }
+
   if (!opts.dir) warnStaleBudgets(plan);
+
+  // --timeout wins over --budget by design; say so instead of dropping the
+  // budget in silence (the header alone does not mention it).
+  if (opts.timeoutMs !== null && opts.budgets.size) {
+    process.stderr.write('run-suite: note: --timeout overrides --budget; ignoring '
+      + Array.from(opts.budgets.keys()).join(', ') + '\n');
+  }
 
   if (opts.list) { printPlan(plan, opts); return 0; }
 
@@ -533,15 +649,6 @@ async function main() {
     process.stderr.write('run-suite: no test files matched'
       + (opts.only ? ' --only ' + JSON.stringify(opts.only) : '') + ' in ' + plan.dir + '\n');
     return 2;
-  }
-
-  if (opts.budgets.size && opts.timeoutMs === null) {
-    const known = new Set(plan.stems);
-    const unknown = Array.from(opts.budgets.keys()).filter((s) => !known.has(s));
-    if (unknown.length) {
-      process.stderr.write('run-suite: warn: --budget names no planned test file: '
-        + unknown.join(', ') + '\n');
-    }
   }
 
   process.stdout.write('dsh-daemon suite: ' + plan.entries.length + ' file'
