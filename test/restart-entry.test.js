@@ -235,19 +235,57 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('client bundle requires only baseline modules (react)',
       required.length > 0 && required.every((n) => n === 'react'),
       JSON.stringify(required));
-    let slotName = null, registered = null;
-    try {
-      clientExports.apply({
-        slots: {
-          inject(name, factory) { slotName = name; factory(); return () => {}; },
-          register(options, component) { registered = { options, component }; return () => {}; },
+    // A list slot rejects a duplicate id, and disposal authority stays with the
+    // registrant — so a client-bundle hot update only works when apply() runs
+    // through ctx.effect (cordis disposes the old effect first).
+    function makeClientCtx() {
+      const rows = [];
+      const effects = [];
+      let slotName = null;
+      const ctx = {
+        effect(fn) {
+          const disposal = fn();
+          effects.push(disposal);
+          return () => { if (typeof disposal === 'function') disposal(); };
         },
-      });
-    } catch (e) { /* asserted below */ }
+        slots: {
+          inject(name, factory) { slotName = name; return factory(); },
+          register(options, component) {
+            if (rows.some((row) => row.options.id === options.id)) {
+              throw new Error('duplicate slot registration for ' + options.id);
+            }
+            const row = { options, component };
+            rows.push(row);
+            return () => {
+              const at = rows.indexOf(row);
+              if (at >= 0) rows.splice(at, 1);
+            };
+          },
+        },
+      };
+      return { ctx, rows, effects, slotName: () => slotName };
+    }
+    let clientCtx = makeClientCtx();
+    try { clientExports.apply(clientCtx.ctx); } catch (e) { /* asserted below */ }
     check('client row mounts in settings.general.group.updates.item',
-      slotName === 'settings.general.group.updates.item', String(slotName));
+      clientCtx.slotName() === 'settings.general.group.updates.item', String(clientCtx.slotName()));
     check('client row has its own id and a component',
-      !!registered && registered.options.id === 'dsh-daemon-restart' && typeof registered.component === 'function');
+      clientCtx.rows.length === 1 && clientCtx.rows[0].options.id === 'dsh-daemon-restart'
+      && typeof clientCtx.rows[0].component === 'function');
+    check('client apply registers through ctx.effect (hot-update disposal)',
+      clientCtx.effects.length === 1 && typeof clientCtx.effects[0] === 'function',
+      'effects=' + clientCtx.effects.length);
+    // Simulate client-hmr: cordis disposes the old fiber, then the new bundle's
+    // apply runs. Without ctx.effect the old row is never released and the
+    // second registration throws (swallowed), leaving the row on old code.
+    let hotUpdateError = null;
+    try {
+      clientCtx.effects[0]();
+      clientExports.apply(clientCtx.ctx);
+    } catch (e) { hotUpdateError = e; }
+    check('client apply survives a hot update (old row released, new one registers)',
+      hotUpdateError === null && clientCtx.rows.length === 1 && clientCtx.effects.length === 2,
+      String(hotUpdateError || ('rows=' + clientCtx.rows.length + ' effects=' + clientCtx.effects.length)));
     check('client factory swallows failures instead of breaking its fiber', /catch \(err\)/.test(clientSrc));
 
     // ---- route handler: same origin accepted, response 202, restart queued --
