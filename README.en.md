@@ -353,6 +353,46 @@ node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drif
 The harness runs the real plugin code with real bash/fs and invokes the tool
 for real.
 
+### Running the tests (`test/run-suite.js`)
+
+```bash
+npm test                                      # full: harness first, then every test/*.test.js
+npm run test:ci                               # CI / publish gate: skips startup-grace, restart-loop, update-gate, harness
+node test/run-suite.js --list                 # print the plan, run nothing (both modes)
+node test/run-suite.js --ci --only web-auth   # only files whose path contains that string
+node test/run-suite.js --timeout 600000       # per-file timeout, 15 min by default
+```
+
+**Why not an `&&` chain.** `test` / `test:ci` used to be two long
+`node a.test.js && node b.test.js && …` commands. `&&` stops at the **first**
+failing (or flaky) file, so every later file silently never ran — the log looked
+like a full run while a PR's own new tests had not executed at all (that happened
+in this repo's review rounds: one `web-auth-refresh` flake meant `restart-entry`,
+`health-route-auth` and `pluginless-health` never ran). `.github/workflows/publish.yml`
+runs exactly that command, so one flake became one red release.
+
+`test/run-suite.js` gives each file **its own child process**, prints a per-file
+`PASS` / `FAIL (exit N)` / `TIMEOUT` banner, **keeps going after a failure**, and
+ends with a (file, duration, result) summary that exits non-zero if anything
+failed. The per-file timeout (15 min by default, `--timeout`) kills the whole
+process **group**, so a watchdog / `dsh web` the test spawned is not left behind.
+
+**Adding a test file needs no script edit**: drop `test/<name>.test.js` into
+`test/` and it is discovered (`*.test.js`, sorted; `test/harness.js` is the
+special first step in full mode). The only per-mode difference is one skip table
+at the top of the runner, every entry with its reason — `--list` prints them.
+
+**Ports are no longer hard-coded.** `pickPort(preferred)` in `test/lib/port.js`
+uses the old number when it is free and otherwise asks the kernel for an
+ephemeral port before handing it to the test's child process. Two suites can
+therefore run on one machine **without colliding** — which makes the external
+global lock an optional "do not fight over CPU" courtesy instead of a
+correctness requirement.
+
+The runner is covered too (`test/runner-self.test.js`, part of both modes): it
+builds throw-away pass/fail/crash/hang fixtures and asserts that later files
+still run, that the counts and exit code are right, that a hang is reported as
+`TIMEOUT`, and that `--list` runs nothing.
 ### v0.1.36 — macOS/Homebrew resilience, persisted install settings, stop marker (issue #13)
 
 **Symptom** (issue #13, macOS + Homebrew node 26 + dsh 0.2.x): after `brew upgrade node` the LaunchAgent pointed at

@@ -35,7 +35,12 @@ const daemonDir = path.join(dshHome, 'daemon');
 const watchdogJs = path.join(daemonDir, 'watchdog.js');
 const watchdogLog = path.join(daemonDir, 'logs', 'watchdog.log');
 const marker = path.join(tmp, 'fake-web.events');
-const PORT = 3093;
+// Resolved at the start of main() (test/lib/port.js): 3093 when it is free, an
+// ephemeral port when this machine already has something there (a leftover run,
+// another suite). Hard-coding it made concurrent runs collide with EADDRINUSE.
+const { pickPort } = require('./lib/port');
+let PORT = 0;
+const PORT_HINT = 3093;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;
@@ -206,6 +211,7 @@ function makeCtx(registered) {
 (async () => {
   let install;
   try {
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home,
       DSH_HOME: dshHome,

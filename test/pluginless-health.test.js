@@ -62,7 +62,12 @@ const watchdogLog = path.join(logDir, 'watchdog.log');
 const webMarker = path.join(tmp, 'fake-web.events');
 const openMarker = path.join(tmp, 'browser-opens.log');
 const pluginlessState = path.join(daemonDir, '.daemon-pluginless');
-const PORT = 3094;
+// Resolved at the start of main() (test/lib/port.js): 3094 when it is free, an
+// ephemeral port when this machine already has something there (a leftover run,
+// another suite). Hard-coding it made concurrent runs collide with EADDRINUSE.
+const { pickPort } = require('./lib/port');
+let PORT = 0;
+const PORT_HINT = 3094;
 // The brief's window: long enough that "it stopped restarting" is a real
 // statement and not "the next restart has not come around yet" (on the broken
 // build the restart period is ~17s).
@@ -406,6 +411,7 @@ async function establishPluginless() {
 
 (async () => {
   try {
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home, DSH_HOME: dshHome,
       DSH_DAEMON_NO_SYSTEM: '1', DSH_DAEMON_AUTOREGEN: '0',
