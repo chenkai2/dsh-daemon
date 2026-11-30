@@ -547,14 +547,32 @@ Precedence, highest first:
    ~4x its measured time);
 4. the 15-minute default.
 
+Those two escape hatches are **local only**: when `CI` / `GITHUB_ACTIONS` is set,
+`--timeout` and `--budget` both exit 2 and the message points at
+`PER_FILE_TIMEOUT_MS` (the publish gate must run declared budgets, not a flag a
+commit can quietly widen — same precedent as `prepublishOnly` gating on
+`GITHUB_ACTIONS`). Given both, `--timeout` wins and the runner says so instead of
+silently dropping `--budget`; a `--budget` naming a file this run will not
+execute (a typo, or one dropped by `--only` / the mode) is exit 2 — including
+under `--list`, because a budget printed but not in force is the hard bug to
+find.
+
 **A `TIMEOUT` is not a `FAIL`.** The per-file banner prints
 `=== TIMEOUT  test/pluginless-health.test.js  [25m03s]   # killed at its 25m00s budget (per-file)`,
-the summary keeps TIMEOUT separate from FAIL and adds a block saying how long
-the file ran before SIGTERM and which budget it hit — it is **not** listed under
+`TIMEOUT` is a value of the existing `result` column (side by side with, but
+distinct from, `FAIL`), and a separate block below the table says how long the
+file ran before SIGTERM and which budget it hit — it is **not** listed under
 `failing files` (that line only lists real failures). The exit code is still
-non-zero. The summary also prints the N slowest files (`--slowest`, default 3,
-`0` disables it): a new name at the top of that list is the signal that a budget
-is stale.
+non-zero, and the counts line is followed by a whole-run verdict
+(`RESULT: OK — 21 passed` / `RESULT: NOT GREEN — 1 timed out (see below)`),
+because `0 failed, 1 timed out` is easy to scan as green. The summary also prints
+the N slowest files (`--slowest`, default 3, `0` disables it): a new name at the
+top of that list is the signal that a budget is stale. Any file that used **more
+than 60%** of its budget reports itself in the summary
+(`used 85% of its 25m00s budget (per-file)`) — the last warning for someone who
+reads only the log. The table itself is self-checked: a non-positive value
+(e.g. `0`) is exit 2, and a key with no matching file (renamed/deleted) prints a
+stderr warning and falls back to the default rather than silently not applying.
 
 **Adding a test file needs no script edit**: drop `test/<name>.test.js` into
 `test/` and it is discovered (`*.test.js`, sorted; `test/harness.js` is the
@@ -574,7 +592,12 @@ still run, that the counts and exit code are right, that a hang is reported as
 `TIMEOUT` (never `FAIL`) and the run continues, and that `--list` runs nothing.
 It also drives millisecond budgets to pin "a file over its own budget times out
 while the others are untouched", "`--timeout` beats the per-file budget" and
-"the slow tail is ordered by measured time and leaves the fast files out".
+"the slow tail is ordered by measured time and leaves the fast files out", plus
+the three things that must never be silently ignored (a mistyped `--budget` under
+`--list`, a `--budget` for a file this run does not execute, and both escape
+hatches refused under CI), the >60% budget self-report, and the two table guards
+(run a temporary copy with a `0` budget or a fake key and assert the exit code /
+warning really fire).
 ### v0.1.36 — macOS/Homebrew resilience, persisted install settings, stop marker (issue #13)
 
 **Symptom** (issue #13, macOS + Homebrew node 26 + dsh 0.2.x): after `brew upgrade node` the LaunchAgent pointed at
