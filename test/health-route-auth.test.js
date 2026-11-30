@@ -80,6 +80,12 @@ check('/dsh-daemon/activity is anonymous (the idle-window probe sends no cookie)
 const commandRoute = routes.find((r) => r.path === '/dsh-daemon/command');
 check('the /dsh-daemon/command route rejects Origin-bearing requests (CSRF guard)',
   !!commandRoute && /req\.headers\.origin/.test(commandRoute.body) && /writeHead\(403/.test(commandRoute.body));
+// The generic rule above now accepts 'required' too (for the browser restart
+// routes), so command's anonymity needs its own pin: it exists precisely
+// because the CLI's curl carries no cookie. Making it 'required' would 401
+// every `dsh-daemon install|uninstall|reinstall` while the suite stayed green.
+check('/dsh-daemon/command stays anonymous (the CLI curl sends no cookie)',
+  !!commandRoute && /auth:\s*'anonymous'/.test(commandRoute.body));
 
 // ---- v0.1.37: the restart entry is session-gated, never anonymous ----------
 // These routes are called from a browser with the GUI session cookie, so
