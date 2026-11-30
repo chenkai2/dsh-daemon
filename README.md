@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.36 | **0.1.x 与 0.2.x** | 修 issue #13 的 mac 韧性五连：① `discover()` 回退链（请求 body / 进程 env 的 `DSH_DAEMON_DSH_BIN`、`~/.local/bin/dsh`、**运行中的 dsh**、`~/.local/lib`、`dirname(execPath)/../lib`、`npm root -g`），空 catch 改为写 watchdog 日志；② Homebrew 的 `Cellar/node/<ver>` 换成稳定的 `<prefix>/bin/node`，CLI 不再写进 Cellar，`ProgramArguments[0]` 失效算 drift 并自愈；③ 安装时解析 pnpm 绝对路径（含 `corepack pnpm` 回退）+ plist/unit 写 `PATH`，没有包管理器时只记一次 `no-package-manager`；④ 安装设置持久化到 `<dshHome>/daemon/config.json`（解析后的布尔/毫秒值），升级重生成按 `override > env > config.json > 默认` 合并，不再把 `download` 悄悄改回 `restart`；⑤ reinstall 不再清 `.daemon-stopped`，仅 `start` 与 `uninstall` 清除。**旧安装需 `dsh_daemon_reinstall` 才能拿到新 plist 的 PATH/node 与 config.json** |
 | 0.1.35 | **0.1.x 与 0.2.x** | `status` / `dsh_daemon_status` 的健康行加 **uptime**：`Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`。取的是本代 `WEB_STARTED`（每次 launch 与收养都会重置，所以它的年龄就是进程年龄），文件缺失（早期安装）时不显示，不编数字。两处共用同一个 `formatUptime()` 并按 `d`/`h`/`m`/`s` 取两级 |
 | 0.1.34 | **0.1.x 与 0.2.x** | 修 issue #9「插件升级自动生成新配置时没有复用安装时的端口，导致无限重启」：包升级后插件启动会按 `GEN_VERSION` 重生成 `watchdog.js`，那条路径把 `DEFAULT_PORT`（3080）当占位符传给了 `discover()`，而 `discover()` 里**显式 portArg 的优先级最高**（高过 `ctx.webServer.port`、`DSH_WEB_PORT`、默认值）⇒ 生成物被写成 `const PORT = 3080`、`.daemon-port` 也被覆写成 3080。装在非默认端口的用户于是被 watchdog 盯着一个没人在服务的端口 ⇒ 永远「不健康」⇒ 无限重启。现在重生成先读安装时写下的 `.daemon-port` 并原样复用；文件缺失/不可读（早期版本装的）才交给 `discover()` 从运行中的 web 推断，而不是猜 3080。**已中招的安装需显式 `dsh_daemon_reinstall port=<真实端口>`** |
 | 0.1.33 | **0.1.x 与 0.2.x** | 修「home 解析只信 shell ⇒ 在 dsh 的受管 shell 环境下丢掉 `DSH_HOME`，watchdog 被写进 `$HOME/.dsh`」：`discover()` 与 `homeAndDshHome()` 都用 `echo ${DSH_HOME:-$HOME/.dsh}` 反查 home，而那条 shell 由 dsh 的 shell 工具托管、不保证继承插件进程的 env —— `docker build` 里实测：镜像 `ENV DSH_HOME=/data1/.dsh`（同进程 `DSH_DAEMON_NO_SYSTEM=1` 生效），却把 watchdog 写成 `/root/.dsh/daemon/watchdog.js`，构建期断言随之失败。现在 home 与 dshHome **优先取 `process.env`**（`HOME`/`USERPROFILE`、`DSH_HOME`），shell 只作兜底；`discover()` 不再另抄一份反查，统一走 `homeAndDshHome()`。新增 `test/home-env-preference.test.js`：让 mock shell 故意丢掉 `DSH_HOME`/`HOME`，断言 watchdog 仍落在进程 env 的 `$DSH_HOME` 下 |
@@ -222,7 +223,7 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 | --- | --- | --- |
 | `DSH_DAEMON_AUTO_UPDATE` | `1` | `0` 关闭检查 |
 | `DSH_DAEMON_UPDATE_INTERVAL` | `6h` | 检查间隔（`ms`/`s`/`m`/`h`/`d`） |
-| `DSH_DAEMON_UPDATE_MODE` | `restart` | `restart` 或 `download` |
+| `DSH_DAEMON_UPDATE_MODE` | `restart` | `restart` 或 `download`；安装/重装时写入 `config.json`，插件升级触发的重生成不会回退（v0.1.36） |
 | `DSH_DAEMON_QUIET_WINDOW` | `5m` | restart 模式重启前所需的安静时间 |
 | `DSH_DAEMON_DEFER_MAX` | `15m` | 活动端点不可达时最多等待多久再重启 |
 | `DSH_DAEMON_NPM_REGISTRY` | `https://registry.npmjs.org` | 检查与 pnpm 更新所用的 registry |
@@ -235,8 +236,16 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 | `DSH_DAEMON_TRUSTED_HOST` | 未设置 | 反代场景：安装/重装时把 Host（可逗号分隔）固化进生成的 watchdog，`dsh web` 启动时自动追加 `--trusted-host`；不设置而由反代进来时 dsh 的 `/api` 会 403。固化进脚本是因为插件自启的 watchdog 拿不到 plist/unit 的环境变量 |
 | `DSH_DAEMON_ALLOW_EPHEMERAL_HOME` | 未设置 | `1` 时允许把注册装到临时 `DSH_HOME`（`/tmp`、`/var/folders`）上；默认拒绝并改用 `~/.dsh`，避免临时目录被清理后 LaunchAgent/systemd 注册永久失效（`DSH_DAEMON_NO_SYSTEM=1` 的测试不受影响） |
 | `DSH_DAEMON_TRUSTED_HOST` | 未设置 | 逗号分隔的 `--trusted-host` 列表（如 `dsh.example.com,10.0.0.5:8080`）。经反向代理（nginx）访问时 Host 头是公网域名，/api 信任围栏会 403——设此项让 dsh web 信任这些 Host |
+| `DSH_DAEMON_DSH_BIN` | 自动探测 | dsh CLI 入口（`.../@deepseek-ai/dsh/lib/bin.js` 或 PATH 上的 dsh）。v0.1.36 起安装命令 body 里的覆盖也生效（GUI 启动的 web 进程无法改进程 env），并且自动探测新增运行中 dsh、`~/.local/bin`、`~/.local/lib`、`dirname(execPath)/../lib` 等回退 |
 
 > 自动更新逻辑位于生成的 `watchdog.js` 中；升级到含新更新逻辑的版本后，运行一次 `dsh_daemon_reinstall` 重新生成。
+>
+> **设置持久化与 pnpm（v0.1.36）**：安装/重装时解析后的设置写入 `~/.dsh/daemon/config.json`，之后按
+> 「请求 body 覆盖 > 进程 env > `config.json` > 默认值」合并；`DSH_DAEMON_NO_SYSTEM`、`ALLOW_EPHEMERAL_HOME`、
+> `CLI_DIR`、`AUTOREGEN`、`TEST_HOOK`、`AUTH_WAIT` 属于操作开关，**不会**写入该文件。pnpm 在安装时解析成
+> 绝对路径（`corepack pnpm` 作为最后回退）并写进 plist/unit 的 `PATH`；完全找不到时只记一次
+> `no-package-manager`，不再每 6 小时报 `pnpm ENOENT` + 版本不匹配。**不提供 `npm install` 回退**：那会改变
+> profile/lockfile 语义，属于另一类变更。
 
 ---
 
@@ -263,9 +272,58 @@ node test/logs-command.test.js                  # 10s tick 默认值 + dsh-daemo
 node test/restart-loop.test.js                  # 收养未托管实例 + 慢 /health 不再误杀
 node test/home-env-preference.test.js           # 受管 shell 丢 DSH_HOME 时 home 仍取进程 env
 node test/update-gate.test.js                   # dsh 兼容区间门禁 + 更新失败分类
+node test/dsh-discovery-fallback.test.js        # 用户前缀安装的 dsh 回退 + 请求 body 覆盖
+node test/node-path-stability.test.js           # Homebrew Cellar node → 稳定符号链接 / CLI 目标
+node test/pnpm-resolution.test.js               # pnpm/corepack 解析 + PATH + no-package-manager
+node test/config-persistence.test.js            # config.json 优先级 / 升级重生成不回退 / 开关不落盘
+node test/stop-marker.test.js                   # stop 标记跨 reinstall 保留，start/uninstall 才清
 ```
 
 测试驱动运行真实插件代码（真实 bash/fs），并真实调用工具。
+
+### v0.1.36 — macOS/Homebrew 韧性 + 安装设置持久化 + stop 标记（issue #13）
+
+**现场**（issue #13，macOS + Homebrew node 26 + dsh 0.2.x）：`brew upgrade node` 后 LaunchAgent 指向被删掉的
+`/opt/homebrew/Cellar/node/<ver>/bin/node`；launchd 下每 6 小时一条 `pnpm spawn failed: spawn pnpm ENOENT`
+加 `update FAILED: … version mismatch`；用户前缀安装（`npm i -g --prefix ~/.local`）的 dsh 找不到；
+`download` 模式在插件升级后被改回 `restart`；`dsh_daemon_stop` 后一次 reinstall 又悄悄恢复监控。
+
+1. **dsh CLI 发现回退**：`discover(portArg, envOverrides)` 的顺序变为「请求 body 的 `DSH_DAEMON_DSH_BIN` →
+   进程 env → `command -v dsh` → `~/.local/bin/dsh` → **运行中的 dsh**（realpath `process.argv[1]` 后向上
+   最多 3 层找 `name === '@deepseek-ai/dsh'` 的 `package.json`，再用其 `lib/bin.js`；不能用 `require.main`，
+   动态插件跑在 `new Function` 沙箱里）→ `~/.local/lib/node_modules/...` → `dirname(process.execPath)/../lib/...`
+   → `npm root -g`」。每个候选都 `existsFile` 校验，命中后再走原有的 realpath/shim 跟随；`dshShim` 保持
+   命中前的路径。`regenerateWatchdogIfStale()` 与 `repairRegistrationIfDrifted()` 里吞异常的空 catch 改为
+   写一行 `[plugin] discovery failed: … — drift repair skipped` / `registration repair failed: …`。
+2. **Homebrew node**：新增纯函数 `stableNodePath(real, exists)` —— realpath 落在 `<prefix>/Cellar/` 时优先
+   `<prefix>/bin/node`、其次 `<prefix>/opt/node/bin/node`，都不存在才保留原路径。`cliWrapperPath` 对 Cellar
+   node 直接返回 `~/.local/bin/dsh-daemon`。注册自愈现在解析**已注册的 node 路径**（mac plist 的
+   `ProgramArguments[0]`、linux 的 `ExecStart`），路径不存在即判 drift，重写并记
+   `repaired stale LaunchAgent (node path gone: …)`。
+3. **pnpm**：安装时按「node 目录 → Cellar 前缀 → `~/.local/bin` → `~/Library/pnpm` → `/opt/homebrew/bin`
+   → `/usr/local/bin` → `command -v pnpm` → `command -v corepack`」解析并烘焙 `const PNPM_BIN`；watchdog
+   运行时再用同一候选 + `PATH` 扫描 + `corepack pnpm` 回退。plist 的 `EnvironmentVariables` 与 systemd
+   unit 的 `Environment=` 都写入去重后的 `PATH`。完全没有包管理器时写一次 `no-package-manager` 检查记录与
+   `.daemon-no-pm` 标记，之后静默，而不是每 6 小时伪造一次「版本不匹配」。
+4. **设置持久化**：解析后的设置写入 `<dshHome>/daemon/config.json`（`version: 1` + `updatedAt` + `settings`，
+   布尔与毫秒数，不存原始字符串）。合并优先级为「请求覆盖 > 进程 env > `config.json` > 默认值」；升级后第一次
+   重生成若没有 `config.json`，先从旧 `watchdog.js` 的常量（`UPDATE_MODE` / `UPDATE_INTERVAL_MS` / …）抢救，
+   再落盘。值发生变化时逐条记 `[plugin] setting updateMode: download -> restart`。`config.json` 损坏只记
+   一行并退回默认值，绝不从 boot hook 抛出。
+5. **stop 标记**：`doInstall()` 不再 `rm .daemon-stopped`；`doUninstall(purge)` 只在真正的 `uninstall`
+   （purge=true）时删除它和 `config.json`，`reinstall` 走 purge=false。reinstall 后若标记仍在，输出
+   `⏸ monitoring stays paused (.daemon-stopped kept) — run dsh_daemon_start to resume`。
+
+**回归测试**（全部进 `test:ci`，红→绿已验证）：`dsh-discovery-fallback`（无 dsh 的 PATH + `~/.local/lib`
+假包；命令路由 body 覆盖）、`node-path-stability`（Cellar → stable、plist arg0、CLI 目标；`registration-drift`
+新增 F6：plist 的 node 路径被删后启动自愈）、`pnpm-resolution`（解析优先级、PATH、corepack、
+no-package-manager 只记一次）、`config-persistence`（`download`/`1m` 在无 env 的重生成后仍保留、变更日志、
+硬排除变量不落盘）、`stop-marker`（stop → reinstall 保留 → start 清除 → uninstall 清除）。
+
+> **升级动作**：旧安装的 plist/unit 里仍是旧的 node 路径且没有 `PATH`，同时 `config.json` 只在安装/重装
+> （或升级后首次启动时从旧脚本抢救）才写入。要完整拿到「稳定 node 路径 + plist PATH + 新 pnpm 逻辑」，
+> 请运行一次 `dsh_daemon_reinstall`（或 `dsh-daemon reinstall`）。手动 stop 过的机器在 reinstall 后会**保持
+> 暂停**，需要 `dsh_daemon_start` 才恢复监控。
 
 ### v0.1.35 — 健康行显示 uptime
 
