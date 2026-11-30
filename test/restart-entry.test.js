@@ -222,8 +222,18 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       check('lib/client.js passes node --check', false, String((e && e.stderr) || e));
     }
     const clientSrc = fs.readFileSync(clientPath, 'utf8');
+    // Guarded entry: no window / no loader facade must be a silent no-op. A
+    // classic script cannot `return` at top level, so this is a guard, not a
+    // try/catch.
+    let guardError = null;
+    try { vm.runInNewContext(clientSrc, {}); } catch (e) { guardError = e; }
+    try { vm.runInNewContext(clientSrc, { window: {} }); } catch (e) { guardError = guardError || e; }
+    check('client bundle is a silent no-op without window or __ModuleLoader__',
+      guardError === null, String(guardError && guardError.stack));
     let registration = null;
-    vm.runInNewContext(clientSrc, { window: { __ModuleLoader__: { load(r) { registration = r; } } } });
+    vm.runInNewContext(clientSrc, {
+      window: { __DSH_DAEMON_TEST__: true, __ModuleLoader__: { load(r) { registration = r; } } },
+    });
     check('client bundle calls window.__ModuleLoader__.load', !!registration);
     check('client bundle registers the package id exactly',
       !!registration && registration.id === '@chenkai114/dsh-daemon',
@@ -247,6 +257,16 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('client bundle requires only baseline modules (react)',
       required.length > 0 && required.every((n) => n === 'react'),
       JSON.stringify(required));
+    // The published bundle must not carry the test-only surface: without the
+    // test global, __test is absent from the module exports.
+    let prodRegistration = null;
+    vm.runInNewContext(clientSrc, { window: { __ModuleLoader__: { load(r) { prodRegistration = r; } } } });
+    const prodExports = prodRegistration && prodRegistration.factory((name) => {
+      if (name === 'react') return fakeReact;
+      throw new Error('unexpected require: ' + name);
+    });
+    check('the published client bundle exposes no __test surface',
+      !!prodExports && prodExports.__test === undefined && typeof prodExports.apply === 'function');
     // A list slot rejects a duplicate id, and disposal authority stays with the
     // registrant — so a client-bundle hot update only works when apply() runs
     // through ctx.effect (cordis disposes the old effect first).
