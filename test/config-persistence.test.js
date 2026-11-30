@@ -14,6 +14,7 @@
 // script still carries them. It also proves the operational switches are never
 // captured (hard exclude).
 'use strict';
+process.env.DSH_DAEMON_TEST_HOOK = '1';
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -201,6 +202,63 @@ function forceRegenerate() {
     check('设置变化时 watchdog.log 记一行 `setting updateMode: download -> restart`',
       logText.indexOf('[plugin] setting updateMode: download -> restart') !== -1,
       logText.split('\n').filter((l) => l.indexOf('setting ') !== -1).slice(-3).join(' | '));
+
+    // ---- S2: an EXPLICIT empty override clears a persisted value ----------
+    // The CLI forwards every DSH_DAEMON_* from the invoking shell, including
+    // empty ones. `DSH_DAEMON_TRUSTED_HOST= dsh-daemon install` must clear the
+    // persisted host, not silently inherit it again.
+    const t = plugin.__test;
+    delete process.env.DSH_DAEMON_TRUSTED_HOST;
+    delete process.env.DSH_DAEMON_NPM_REGISTRY;
+    await t.doInstall(PORT, { DSH_DAEMON_TRUSTED_HOST: '', DSH_DAEMON_NPM_REGISTRY: '' });
+    killSpawned();
+    let cleared = JSON.parse(fs.readFileSync(configJson, 'utf8')).settings;
+    check('S2 空 override 清掉持久化的 trustedHost', cleared.trustedHost === '', JSON.stringify(cleared.trustedHost));
+    check('S2 空 override 把 registry 清回默认', cleared.npmRegistry === 'https://registry.npmjs.org', cleared.npmRegistry);
+    let clearedText = fs.readFileSync(watchdogJs, 'utf8');
+    check('S2 生成脚本里 trustedHost 已清空、registry 回默认',
+      clearedText.indexOf('DSH_DAEMON_TRUSTED_HOST || ""') !== -1 &&
+      clearedText.indexOf('const NPM_REGISTRY = "https://registry.npmjs.org";') !== -1);
+
+    // A MISSING key still inherits: process env first, then config.
+    process.env.DSH_DAEMON_TRUSTED_HOST = 'inherited.example.test';
+    await t.doInstall(PORT, {});
+    killSpawned();
+    let inherited = JSON.parse(fs.readFileSync(configJson, 'utf8')).settings;
+    check('S2 不传 key 时仍然继承进程 env', inherited.trustedHost === 'inherited.example.test', inherited.trustedHost);
+    delete process.env.DSH_DAEMON_TRUSTED_HOST;
+    await t.doInstall(PORT, {});
+    killSpawned();
+    inherited = JSON.parse(fs.readFileSync(configJson, 'utf8')).settings;
+    check('S2 不传 key 且 env 为空时继承 config', inherited.trustedHost === 'inherited.example.test', inherited.trustedHost);
+
+    // ---- S7: credentials in a registry URL must not reach the log ---------
+    process.env.DSH_DAEMON_NPM_REGISTRY = 'https://user:tok3n@registry.example.test';
+    forceRegenerate();
+    await plugin.apply(makeCtx());
+    await waitFor(
+      () => fs.readFileSync(watchdogJs, 'utf8').indexOf('const NPM_REGISTRY = "https://user:tok3n@registry.example.test";') !== -1,
+      15000);
+    killSpawned();
+    const redactedLog = fs.readFileSync(watchdogLog, 'utf8');
+    check('S7 设置变更日志脱敏 userinfo（不含 tok3n）',
+      redactedLog.indexOf('tok3n') === -1 &&
+      redactedLog.indexOf('setting npmRegistry: https://registry.npmjs.org -> https://***@registry.example.test') !== -1,
+      redactedLog.split('\n').filter((l) => l.indexOf('npmRegistry') !== -1).slice(-2).join(' | '));
+
+    // ---- S1: deleting config.json is not a SILENT reset ------------------
+    for (const k of ['DSH_DAEMON_UPDATE_MODE', 'DSH_DAEMON_NPM_REGISTRY', 'DSH_DAEMON_TRUSTED_HOST',
+      'DSH_DAEMON_UPDATE_INTERVAL', 'DSH_DAEMON_QUIET_WINDOW', 'DSH_DAEMON_OPEN_BROWSER',
+      'DSH_DAEMON_STARTUP_GRACE']) delete process.env[k];
+    fs.unlinkSync(configJson);
+    await plugin.apply(makeCtx());                       // script current, config missing
+    const salvagedBack = await waitFor(() => fs.existsSync(configJson), 10000);
+    const salvagedSettings = salvagedBack ? JSON.parse(fs.readFileSync(configJson, 'utf8')).settings : {};
+    check('S1 缺失 config.json 时从旧 watchdog 抢救并回写', salvagedBack && salvagedSettings.updateMode === 'restart',
+      JSON.stringify(salvagedSettings));
+    check('S1 抢救写一行日志',
+      fs.readFileSync(watchdogLog, 'utf8').indexOf('settings salvaged from existing watchdog (config.json missing)') !== -1);
+    check('S6 config.json 原子写不残留 .tmp', !fs.existsSync(configJson + '.tmp'));
   } finally {
     killSpawned();
     try { execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }

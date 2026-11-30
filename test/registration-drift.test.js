@@ -193,6 +193,29 @@ function killSpawned() {
       fs.readFileSync(plist, 'utf8').split('\n').slice(4, 10).join(' | '));
     check('F6 自愈日志记录 node path gone',
       (fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '').indexOf('node path gone') !== -1);
+
+    // F7 (S3): a pre-0.1.36 plist has no PATH. It is deliberately NOT drift
+    // (rewriting could clobber a hand-edited registration), but it must be
+    // visible once instead of silently staying broken.
+    fs.writeFileSync(plist,
+      fs.readFileSync(plist, 'utf8')
+        .replace(/\n[ \t]*<key>PATH<\/key>\s*\n[ \t]*<string>[^<]*<\/string>/, ''),
+      'utf8');
+    check('F7 前提：plist 已去掉 PATH', fs.readFileSync(plist, 'utf8').indexOf('<key>PATH</key>') === -1);
+    const noPathPlist = fs.readFileSync(plist, 'utf8');
+    const advisoryCount = () => {
+      const text = fs.existsSync(watchdogLog) ? fs.readFileSync(watchdogLog, 'utf8') : '';
+      return (text.match(/registration lacks PATH \(pre-0\.1\.36\)/g) || []).length;
+    };
+    const advisoryBefore = advisoryCount();
+    await plugin.apply(makeCtx([]));                          // config current, plist lacks PATH
+    const advised = await waitFor(() => advisoryCount() > advisoryBefore, 10000);
+    check('F7 缺 PATH 时提示重装且不改写注册', advised && fs.readFileSync(plist, 'utf8') === noPathPlist,
+      fs.readFileSync(plist, 'utf8').indexOf('<key>PATH</key>') !== -1 ? 'plist was rewritten' : 'no advisory');
+    await plugin.apply(makeCtx([]));
+    await sleep(600);
+    check('F7 advisory 只记一次', advisoryCount() === advisoryBefore + 1,
+      'count=' + advisoryCount());
     } else {
       console.log('  [skip] F3/F2 注册自愈（仅 macOS：断言对象是 LaunchAgent plist）');
     }

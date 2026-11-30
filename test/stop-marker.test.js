@@ -6,6 +6,7 @@
 // user's explicit request. Only `start` (and a full `uninstall`, which purges
 // state) may clear the marker now.
 'use strict';
+process.env.DSH_DAEMON_TEST_HOOK = '1';
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -126,6 +127,8 @@ function killSpawned() {
     check('reinstall 后 .daemon-stopped 仍然存在', fs.existsSync(marker));
     check('reinstall 输出说明监控仍暂停（stays paused）', /stays paused/.test(reinstallOut),
       reinstallOut.split('\n').filter((l) => l.indexOf('paused') !== -1).join(' | '));
+    check('reinstall 输出不再自相矛盾地宣称会自动启动', /Start automatically on login/.test(reinstallOut) === false &&
+      /monitoring is PAUSED/.test(reinstallOut), reinstallOut.split('\n').slice(-12).join(' | '));
     check('reinstall 的卸载阶段保留 config.json', fs.existsSync(configJson));
 
     // ---- start: only place that clears it (besides purge uninstall) -----
@@ -140,6 +143,15 @@ function killSpawned() {
     killSpawned();
     check('uninstall(purge) 清除 .daemon-stopped', !fs.existsSync(marker));
     check('uninstall(purge) 清除 config.json', !fs.existsSync(configJson));
+
+    // ---- S5: doUninstall() with NO argument defaults to purge -------------
+    // A forgotten argument must not turn an uninstall into "keep settings".
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.writeFileSync(marker, new Date().toISOString(), 'utf8');
+    fs.writeFileSync(configJson, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), settings: {} }), 'utf8');
+    await plugin.__test.doUninstall();
+    check('S5 doUninstall() 无参默认 purge：清掉 .daemon-stopped', !fs.existsSync(marker));
+    check('S5 doUninstall() 无参默认 purge：清掉 config.json', !fs.existsSync(configJson));
   } finally {
     killSpawned();
     try { execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }

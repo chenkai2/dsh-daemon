@@ -110,8 +110,13 @@ function makeCtx() {
     const svcPath = t.servicePath(CELLAR, home);
     const parts = svcPath.split(':');
     check('service PATH 以 node 目录开头', parts[0] === '/opt/homebrew/Cellar/node/26.13.1_2/bin', svcPath);
-    check('service PATH 含 Homebrew / ~/.local/bin / ~/Library/pnpm / usr-local / 系统目录',
-      ['/opt/homebrew/bin', home + '/.local/bin', home + '/Library/pnpm', '/usr/local/bin', '/usr/bin', '/bin'].every((d) => parts.indexOf(d) !== -1), svcPath);
+    // B1: launchd's PATH is REPLACED by this value. The default launchd PATH
+    // contains /usr/sbin:/sbin and lsof lives only in /usr/sbin on macOS, so
+    // omitting them silently breaks stop/restart/adoption and the supervised
+    // web's shell tool (netstat/ifconfig/pmset). Keep both.
+    check('service PATH 含 Homebrew / ~/.local/bin / ~/Library/pnpm / usr-local / 系统目录（含 /usr/sbin、/sbin）',
+      ['/opt/homebrew/bin', home + '/.local/bin', home + '/Library/pnpm', '/usr/local/bin', '/usr/bin', '/usr/sbin', '/bin', '/sbin']
+        .every((d) => parts.indexOf(d) !== -1), svcPath);
     check('service PATH 去重（Cellar 前缀与 /opt/homebrew/bin 不重复出现）',
       parts.filter((d) => d === '/opt/homebrew/bin').length === 1, svcPath);
 
@@ -123,10 +128,12 @@ function makeCtx() {
       plist.indexOf('<key>PATH</key>') !== -1 && plist.indexOf(plist.match(/<key>PATH<\/key>\s*<string>([^<]*)</)[1]) !== -1,
       plist.split('\n').filter((l) => l.indexOf('PATH') !== -1).join(' | '));
     const unit = t.systemdUnit(cfg, p);
-    check('systemd unit 写入 Environment=PATH=',
-      /^Environment=PATH=.+$/m.test(unit), unit.split('\n').filter((l) => l.indexOf('PATH') !== -1).join(' | '));
-
+    check('systemd unit 写入 Environment=PATH=（可带引号）',
+      /^Environment="?PATH=.+"?$/m.test(unit), unit.split('\n').filter((l) => l.indexOf('PATH') !== -1).join(' | '));
     const script = t.watchdogScript(cfg, p, {});
+    // exec-bit check: a non-executable file in PATH must not be spawned.
+    check('生成脚本的 findOnPath 检查可执行位（X_OK）',
+      script.indexOf('function isExecutable(') !== -1 && script.indexOf('FS.constants.X_OK') !== -1);
     check('生成脚本烘焙绝对 PNPM_BIN', script.indexOf('const PNPM_BIN = "";') !== -1);
     check('生成脚本有 pnpm 运行时扫描（烘焙路径 → 候选 → PATH → corepack）',
       script.indexOf('function findOnPath(') !== -1 && script.indexOf('function pnpmBinPath()') !== -1 && script.indexOf('viaCorepack') !== -1);
@@ -141,6 +148,20 @@ function makeCtx() {
       script.indexOf("'install'") === -1 || script.indexOf('runNpmInstall') === -1);
     check('corepack 回退以 `pnpm` 作为第一个参数',
       script.indexOf("if (bin.viaCorepack) args.push('pnpm');") !== -1);
+
+    // ---- systemd quoting / ExecStart parsing (spaces in $HOME or node dir) --
+    check('systemdQuote 对含空格路径加引号',
+      t.systemdQuote('/opt/My Node/bin/node') === '"/opt/My Node/bin/node"',
+      t.systemdQuote('/opt/My Node/bin/node'));
+    check('systemdQuote 对安全 token 保持裸写', t.systemdQuote('/opt/homebrew/bin/node') === '/opt/homebrew/bin/node');
+    const parsed = t.systemdExecStartArgs('ExecStart="/opt/My Node/bin/node" "/home/a b/watchdog.js"\n');
+    check('ExecStart 解析支持带引号/空格的 node 路径',
+      parsed && parsed[0] === '/opt/My Node/bin/node' && parsed[1] === '/home/a b/watchdog.js',
+      JSON.stringify(parsed));
+    const parsedEscaped = t.systemdExecStartArgs('ExecStart=/opt/My\\ Node/bin/node /home/a\\ b/watchdog.js\n');
+    check('ExecStart 解析支持反斜杠转义的空格',
+      parsedEscaped && parsedEscaped[0] === '/opt/My Node/bin/node' && parsedEscaped[1] === '/home/a b/watchdog.js',
+      JSON.stringify(parsedEscaped));
   } finally {
     try { execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }
   }
