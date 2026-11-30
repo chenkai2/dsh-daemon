@@ -192,7 +192,10 @@ dsh-daemon logs — dsh web startup diagnostics
 1. **设置 → 通用（General）→ 更新（Updates）** 分组里的一行「重启 DSH web」。
    它由手写的 `lib/client.js` 提供（闭包工厂 + `window.__ModuleLoader__.load`，只
    `require('react')`，**没有新增构建链**）。按钮先确认，再 `POST` 下面的路由，然后轮询
-   `/health`，服务恢复后自动刷新页面（登录态按 port-authority 保持）。
+   `/health`：**只有先观察到一次探测失败**（旧进程真的停了）才把 200 当恢复并自动刷新；
+   若一直 200 则提示「未观察到中断，可能未重启」而不是假装成功。轮询上限 8 分钟（覆盖
+   watchdog 的 5 分钟启动宽限），cookie 按 **host** 作用域而不是端口、签名 key 持久，
+   所以重启后登录态保持。
    > **这一版是最后一次需要手动重启。** 新 client row 需要一次 entry 重建才会出现；
    > 之后 client bundle 的更新由 client-hmr 的 stat 轮询自动生效，不再需要重启。
    > 在没有 `dsh.client` 支持的旧 dsh 上，控制页仍是可用的兜底入口。

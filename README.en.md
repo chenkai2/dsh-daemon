@@ -235,8 +235,11 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.37 ships 
 1. A **"Restart DSH web" row in Settings → General → Updates**, provided by a hand-written
    `lib/client.js` (closure factory + `window.__ModuleLoader__.load`, `require('react')` only,
    **no build chain added**). The button confirms, `POST`s the route below, then polls
-   `/health` and reloads the page once the server is back (the login cookie is port-scoped
-   and survives).
+   `/health`: a 200 counts as recovery **only after one probe has failed** (the old process
+   really went away); an all-200 window reports "no interruption observed, the restart may not
+   have happened" instead of faking success. The poll window is 8 minutes (covering the
+   watchdog's 5-minute startup grace); the browser cookie is scoped to the **host**, not the
+   port, and the signing key persists, so the session survives the restart.
    > **This is the last release that needs a manual restart.** A new client row appears only
    > after one entry rebuild; afterwards client-bundle updates are picked up by client-hmr's
    > stat polling with no restart. On dsh builds without `dsh.client` support the control
