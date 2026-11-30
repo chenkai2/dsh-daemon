@@ -241,7 +241,9 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 > 自动更新逻辑位于生成的 `watchdog.js` 中；升级到含新更新逻辑的版本后，运行一次 `dsh_daemon_reinstall` 重新生成。
 >
 > **设置持久化与 pnpm（v0.1.36）**：安装/重装时解析后的设置写入 `~/.dsh/daemon/config.json`，之后按
-> 「请求 body 覆盖 > 进程 env > `config.json` > 默认值」合并；`DSH_DAEMON_NO_SYSTEM`、`ALLOW_EPHEMERAL_HOME`、
+> 「显式请求覆盖（key 存在，含空串）> 进程 env > `config.json` > 默认值」合并；要重置一条已持久化的设置，
+> 显式传空值即可（如 `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`），不传则继续继承；
+> `DSH_DAEMON_NO_SYSTEM`、`ALLOW_EPHEMERAL_HOME`、
 > `CLI_DIR`、`AUTOREGEN`、`TEST_HOOK`、`AUTH_WAIT` 属于操作开关，**不会**写入该文件。pnpm 在安装时解析成
 > 绝对路径（`corepack pnpm` 作为最后回退）并写进 plist/unit 的 `PATH`；完全找不到时只记一次
 > `no-package-manager`，不再每 6 小时报 `pnpm ENOENT` + 版本不匹配。**不提供 `npm install` 回退**：那会改变
@@ -277,6 +279,7 @@ node test/node-path-stability.test.js           # Homebrew Cellar node → 稳�
 node test/pnpm-resolution.test.js               # pnpm/corepack 解析 + PATH + no-package-manager
 node test/config-persistence.test.js            # config.json 优先级 / 升级重生成不回退 / 开关不落盘
 node test/stop-marker.test.js                   # stop 标记跨 reinstall 保留，start/uninstall 才清
+node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + 空格路径 + PATH 提示
 ```
 
 测试驱动运行真实插件代码（真实 bash/fs），并真实调用工具。
@@ -299,26 +302,49 @@ node test/stop-marker.test.js                   # stop 标记跨 reinstall 保�
    `<prefix>/bin/node`、其次 `<prefix>/opt/node/bin/node`，都不存在才保留原路径。`cliWrapperPath` 对 Cellar
    node 直接返回 `~/.local/bin/dsh-daemon`。注册自愈现在解析**已注册的 node 路径**（mac plist 的
    `ProgramArguments[0]`、linux 的 `ExecStart`），路径不存在即判 drift，重写并记
-   `repaired stale LaunchAgent (node path gone: …)`。
+   `repaired stale LaunchAgent (node path gone: …)`。对于**没有 PATH 的存量注册**（pre-0.1.36）不改写，
+   但每个注册状态提示一次 `registration lacks PATH (pre-0.1.36); run dsh_daemon_reinstall`，避免静默遗漏。
 3. **pnpm**：安装时按「node 目录 → Cellar 前缀 → `~/.local/bin` → `~/Library/pnpm` → `/opt/homebrew/bin`
    → `/usr/local/bin` → `command -v pnpm` → `command -v corepack`」解析并烘焙 `const PNPM_BIN`；watchdog
    运行时再用同一候选 + `PATH` 扫描 + `corepack pnpm` 回退。plist 的 `EnvironmentVariables` 与 systemd
-   unit 的 `Environment=` 都写入去重后的 `PATH`。完全没有包管理器时写一次 `no-package-manager` 检查记录与
+   unit 的 `Environment=` 都写入去重后的 `PATH`（node 目录、`/opt/homebrew/bin`、`~/.local/bin`、`~/Library/pnpm`、
+   `/usr/local/bin`、`/usr/bin`、**`/usr/sbin`、`/sbin`**、`/bin`）——launchd 是**替换**默认 PATH，
+   而 macOS 的 `lsof` 只在 `/usr/sbin`，缺了会让 stop/restart/adoption 静默失效。完全没有包管理器时写一次 `no-package-manager` 检查记录与
    `.daemon-no-pm` 标记，之后静默，而不是每 6 小时伪造一次「版本不匹配」。
 4. **设置持久化**：解析后的设置写入 `<dshHome>/daemon/config.json`（`version: 1` + `updatedAt` + `settings`，
-   布尔与毫秒数，不存原始字符串）。合并优先级为「请求覆盖 > 进程 env > `config.json` > 默认值」；升级后第一次
+   布尔与毫秒数，不存原始字符串；temp + rename 原子替换）。合并优先级为「显式请求覆盖 > 进程 env > `config.json` > 默认值」：
+   请求 body 里**存在这个 key**（哪怕空串）就是显式值，空串表示清空/回默认；只有 key 不存在才继续回落。
+   因此 `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall` 能清掉已持久化的可信 Host。升级后第一次
    重生成若没有 `config.json`，先从旧 `watchdog.js` 的常量（`UPDATE_MODE` / `UPDATE_INTERVAL_MS` / …）抢救，
-   再落盘。值发生变化时逐条记 `[plugin] setting updateMode: download -> restart`。`config.json` 损坏只记
-   一行并退回默认值，绝不从 boot hook 抛出。
-5. **stop 标记**：`doInstall()` 不再 `rm .daemon-stopped`；`doUninstall(purge)` 只在真正的 `uninstall`
-   （purge=true）时删除它和 `config.json`，`reinstall` 走 purge=false。reinstall 后若标记仍在，输出
+   并记一行 `settings salvaged from existing watchdog (config.json missing)`，再落盘。值发生变化时逐条记
+   `[plugin] setting updateMode: download -> restart`（URL 里的 userinfo 会脱敏成 `//***@`）。`config.json`
+   损坏只记一行并退回默认值，绝不从 boot hook 抛出。
+5. **stop 标记**：`doInstall()` 不再 `rm .daemon-stopped`；`doUninstall(purge)` 默认 `purge=true`（忘了传参
+   也不会“卸载却留着设置”），真正的 `uninstall` 删除它和 `config.json`，`reinstall` 显式传 false。reinstall 后若标记仍在，输出
    `⏸ monitoring stays paused (.daemon-stopped kept) — run dsh_daemon_start to resume`。
 
 **回归测试**（全部进 `test:ci`，红→绿已验证）：`dsh-discovery-fallback`（无 dsh 的 PATH + `~/.local/lib`
 假包；命令路由 body 覆盖）、`node-path-stability`（Cellar → stable、plist arg0、CLI 目标；`registration-drift`
 新增 F6：plist 的 node 路径被删后启动自愈）、`pnpm-resolution`（解析优先级、PATH、corepack、
 no-package-manager 只记一次）、`config-persistence`（`download`/`1m` 在无 env 的重生成后仍保留、变更日志、
-硬排除变量不落盘）、`stop-marker`（stop → reinstall 保留 → start 清除 → uninstall 清除）。
+硬排除变量不落盘、空 override 清空、脱敏、原子写、缺失后抢救日志）、`stop-marker`（stop → reinstall 保留 →
+start 清除 → uninstall 清除 → 无参 uninstall 默认 purge）、`registration-drift-linux`（Linux `ExecStart`
+失效 node 判 drift、带引号/转义空格的 node 路径不误判、缺 PATH 只提示一次）。
+
+**CR 第一轮补丁**
+
+- **B1**：`servicePath` 补 `/usr/sbin`、`/sbin`（launchd 替换默认 PATH；`lsof` 仅在 `/usr/sbin`，
+  `listenerPid()`/`killByPort()` 与受监管 web 的 shell 工具都依赖它）。
+- **S1**：缺失 `config.json` 时从旧 watchdog 抢救会记一行日志，不再是“删文件 = 静默假重置”。
+- **S2**：覆盖语义区分「key 存在（含空串）」与「不存在」，空串可清空已持久化的 trustedHost/registry；
+  不传时仍按 env → config 继承。重置示例：`DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`。
+- **S3**：存量注册缺 `PATH` 不改写，但提示一次 `registration lacks PATH (pre-0.1.36); run dsh_daemon_reinstall`。
+- **S4**：新增 Linux drift 用例（`registration-drift-linux`），覆盖 `ExecStart` 解析 + 失效 node 判 drift + 重写。
+- **S5**：`doUninstall()` 默认 `purge=true`，只有 `reinstall` 显式传 false。
+- **S6**：`config.json` 改为 temp + rename 原子替换。
+- **S7**：设置变更日志对 URL userinfo 脱敏。
+- 另修：`ExecStart` 解析支持引号/反斜杠转义的空格（不再每次 boot 误判 drift）；systemd `Environment=` /
+  `ExecStart=` 对含空格路径加引号；暂停安装不再宣称会自动启动；`findOnPath` 检查可执行位（`X_OK`）。
 
 > **升级动作**：旧安装的 plist/unit 里仍是旧的 node 路径且没有 `PATH`，同时 `config.json` 只在安装/重装
 > （或升级后首次启动时从旧脚本抢救）才写入。要完整拿到「稳定 node 路径 + plist PATH + 新 pnpm 逻辑」，

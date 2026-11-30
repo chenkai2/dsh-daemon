@@ -303,10 +303,13 @@ into the generated watchdog script:
 > regenerate it.
 >
 > **Settings persistence and pnpm (v0.1.36)**: the resolved install settings are
-> written to `~/.dsh/daemon/config.json` and merged as "request-body override >
+> written to `~/.dsh/daemon/config.json` and merged as "explicit request override (key present, even empty) >
 > process env > `config.json` > default". `DSH_DAEMON_NO_SYSTEM`,
 > `ALLOW_EPHEMERAL_HOME`, `CLI_DIR`, `AUTOREGEN`, `TEST_HOOK` and `AUTH_WAIT`
-> are operational switches and are **never** persisted. pnpm is resolved to an
+> are operational switches and are **never** persisted. To reset a persisted
+> setting, pass it explicitly empty (e.g. `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`); omitting it keeps
+> inheriting.
+> pnpm is resolved to an
 > absolute path at install time (`corepack pnpm` as the last fallback) and the
 > service PATH is written into the plist/unit; when nothing exists, one
 > `no-package-manager` record is written instead of a `pnpm ENOENT` + version
@@ -342,6 +345,7 @@ node test/node-path-stability.test.js           # Homebrew Cellar node → stabl
 node test/pnpm-resolution.test.js               # pnpm/corepack resolution + PATH + no-package-manager
 node test/config-persistence.test.js            # config.json precedence / upgrade regenerate / switches excluded
 node test/stop-marker.test.js                   # stop marker survives reinstall; start/uninstall clear it
+node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + spaced paths + PATH advisory
 ```
 
 The harness runs the real plugin code with real bash/fs and invokes the tool
@@ -366,20 +370,29 @@ reinstall after `dsh_daemon_stop` silently resumed monitoring.
    `<prefix>/bin/node`, then `<prefix>/opt/node/bin/node`, and keeps the Cellar path only when neither exists.
    `cliWrapperPath` returns `~/.local/bin/dsh-daemon` for a Cellar node. Registration repair now parses the
    **registered node path** (mac plist `ProgramArguments[0]`, linux `ExecStart`) and treats a missing path as drift,
-   rewriting it and logging `repaired stale LaunchAgent (node path gone: …)`.
+   rewriting it and logging `repaired stale LaunchAgent (node path gone: …)`. A pre-0.1.36 registration without
+   `PATH` is deliberately NOT rewritten (that could clobber a hand-edited unit), but it gets one
+   `registration lacks PATH (pre-0.1.36); run dsh_daemon_reinstall` advisory per registration state.
 3. **pnpm** — resolved at install time (node dir → Cellar prefix → `~/.local/bin` → `~/Library/pnpm` →
    `/opt/homebrew/bin` → `/usr/local/bin` → `command -v pnpm` → `command -v corepack`) and baked as
    `const PNPM_BIN`. At runtime the watchdog retries the same candidates plus a `PATH` scan and `corepack pnpm`;
-   the plist `EnvironmentVariables` and the systemd `Environment=` carry a deduped `PATH`. With no package manager
+   the plist `EnvironmentVariables` and the systemd `Environment=` carry a deduped `PATH` (node dir,
+   `/opt/homebrew/bin`, `~/.local/bin`, `~/Library/pnpm`, `/usr/local/bin`, `/usr/bin`, **`/usr/sbin`, `/sbin`**,
+   `/bin`) — launchd REPLACES its default PATH and macOS `lsof` lives only in `/usr/sbin`, so omitting them makes
+   stop/restart/adoption fail silently. With no package manager
    it records `no-package-manager` once (`.daemon-no-pm`) and stays quiet instead of faking a version mismatch
    every 6 h.
 4. **Persisted settings** — the resolved values go to `<dshHome>/daemon/config.json` (`version: 1` + `updatedAt` +
-   `settings`, booleans/ms, never raw strings). Precedence is "request override > process env > `config.json` >
-   default". When the file is absent the first regenerate salvages the old constants from `watchdog.js`. A changed
-   value logs `[plugin] setting updateMode: download -> restart`. A corrupt file degrades to defaults with one log
-   line and never throws out of the boot hook.
+   `settings`, booleans/ms, never raw strings; written atomically via temp + rename). Precedence is "explicit
+   request override > process env > `config.json` > default": a KEY present in the request body (even empty)
+   is an explicit value, and an empty one clears/reverts it — so `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`
+   actually clears a persisted trusted host. When the file is absent the first regenerate salvages the old
+   constants from `watchdog.js` and logs `settings salvaged from existing watchdog (config.json missing)`. A
+   changed value logs `[plugin] setting updateMode: download -> restart` with URL userinfo redacted (`//***@`).
+   A corrupt file degrades to defaults with one log line and never throws out of the boot hook.
 5. **Stop marker** — `doInstall()` no longer removes `.daemon-stopped`; `doUninstall(purge)` deletes it (and
-   `config.json`) only for a real `uninstall`, while `reinstall` passes purge=false. After a reinstall the output
+   `config.json`) for a real `uninstall` and now DEFAULTS to purge=true (a forgotten argument must not mean
+   "uninstalled but kept everything"), while `reinstall` passes purge=false. After a reinstall the output
    says `⏸ monitoring stays paused (.daemon-stopped kept) — run dsh_daemon_start to resume`.
 
 **Regression tests** (all in `test:ci`, verified red→green): `dsh-discovery-fallback` (no dsh on PATH + a
@@ -387,7 +400,25 @@ reinstall after `dsh_daemon_stop` silently resumed monitoring.
 `registration-drift` gained F6: a deleted plist node path is repaired on boot), `pnpm-resolution` (precedence, PATH,
 corepack, single no-package-manager record), `config-persistence` (`download`/`1m` survive an env-less regenerate,
 change log, excluded switches not persisted), `stop-marker` (stop → reinstall keeps → start clears → uninstall
-purges).
+purges; a bare `doUninstall()` purges), `registration-drift-linux` (Linux `ExecStart` node-gone drift, quoted
+and backslash-escaped node paths with spaces, one PATH advisory).
+
+**Review round-1 fixes**
+
+- **B1**: `servicePath` now includes `/usr/sbin` and `/sbin` (launchd replaces its default PATH; macOS `lsof`
+  lives only in `/usr/sbin`, and `listenerPid()`/`killByPort()` plus the supervised web's shell tool need it).
+- **S1**: salvaging settings because `config.json` is missing now logs a line instead of looking like a silent reset.
+- **S2**: override semantics distinguish "key present (even empty)" from "key absent"; an empty value clears a
+  persisted trustedHost/registry, absence still inherits env → config. Reset example:
+  `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`.
+- **S3**: a registration without `PATH` is not rewritten but gets one advisory.
+- **S4**: new Linux drift test covering `ExecStart` parsing, a deleted node, and the advisory.
+- **S5**: `doUninstall()` defaults to `purge=true`; only reinstall passes false.
+- **S6**: `config.json` is replaced atomically (temp + rename).
+- **S7**: setting-change logs redact URL userinfo.
+- Also: `ExecStart` parsing handles quoted/backslash-escaped spaces (no more per-boot rewrite), systemd
+  `Environment=`/`ExecStart=` quote paths with spaces, a paused install no longer claims it will auto-start,
+  and `findOnPath` checks the executable bit (`X_OK`).
 
 > **Upgrade action**: an existing install still has the old node path and no `PATH` in its plist/unit, and
 > `config.json` is only written by install/reinstall (or by the first boot after the upgrade, salvaged from the old
