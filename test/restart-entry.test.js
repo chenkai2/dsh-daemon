@@ -166,6 +166,9 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       /nohup ' \+ sq\(node\) \+ ' ' \+ sq\(p\.watchdogJs\) \+ ' --restart/.test(src));
     check('the response is sent before the trigger (~500ms)',
       /json\(202,/.test(src) && /RESTART_RESPONSE_DELAY_MS = 500/.test(src));
+    check('async route handlers attach a catch (no floating promise)',
+      /void handleDshDaemonRestart\(req, res\)\.catch\(/.test(src)
+      && /void handleDshDaemonUi\(req, res\)\.catch\(/.test(src));
     check('status output points at the control page (both CLI and tool)',
       (src.match(/Restart:  \/dsh-daemon\/ui on the GUI host:port/g) || []).length === 2
       && (src.match(/\/dsh-daemon\/ui/g) || []).length >= 3,
