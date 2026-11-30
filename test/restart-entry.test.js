@@ -162,6 +162,8 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       /parsed\.host\.toLowerCase\(\) === String\(host\)\.trim\(\)\.toLowerCase\(\)/.test(src));
     check('the restart trigger is the detached watchdog --restart (no second restart mechanism)',
       /CP\.spawn\(process\.execPath, \[p\.watchdogJs, '--restart'\]/.test(src) && /detached: true/.test(src));
+    check('dynamic-sandbox fallback spawns the same watchdog through the shell service',
+      /nohup ' \+ sq\(node\) \+ ' ' \+ sq\(p\.watchdogJs\) \+ ' --restart/.test(src));
     check('the response is sent before the trigger (~500ms)',
       /json\(202,/.test(src) && /RESTART_RESPONSE_DELAY_MS = 500/.test(src));
     check('status output points at the control page (both CLI and tool)',
@@ -352,8 +354,6 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     res = await call(routes.get('/dsh-daemon/ui'), fakeReq('GET', { host: '127.0.0.1:' + PORT }));
     check('control page reports a missing install and disables the button',
       res.body.indexOf('❌ 未安装') !== -1 && /<button id="go" disabled>/.test(res.body));
-
-    check('no real process was ever spawned by this test', true);
   } finally {
     try { execFileSync('/bin/bash', ['-c', 'rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }
   }
