@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.37 | **0.1.x and 0.2.x** | Issue #11's **browser restart entry**: (1) a "Restart DSH web" row in Settings → General → Updates, provided by a hand-written `lib/client.js` closure factory (**no build chain added**); (2) a bookmarkable control page at `http://127.0.0.1:<port>/dsh-daemon/ui`; (3) `POST /dsh-daemon/restart` (`auth: 'required'` + strict same-origin check) that answers `202` first and triggers the watchdog's `--restart` detached ~500 ms later; (4) a `dsh_daemon_restart` tool. Both `status` surfaces print the control-page URL. **This is the last release that needs a manual restart**; later client-bundle updates are picked up by client-hmr polling |
 | 0.1.35 | **0.1.x and 0.2.x** | The healthy line in `status` / `dsh_daemon_status` now carries **uptime**: `Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`. It comes from this generation's `WEB_STARTED` (reset by every launch and by adoption, so its age is the process age); when the file is missing (older installs) the suffix is omitted rather than invented. Both surfaces share one `formatUptime()` and pick two units (`d`/`h`/`m`/`s`) |
 | 0.1.34 | **0.1.x and 0.2.x** | Fixes issue #9 "an upgrade regenerates the config without reusing the install port, causing endless restarts": after a package upgrade the plugin regenerates `watchdog.js` from `GEN_VERSION`, and that path forwarded the `DEFAULT_PORT` (3080) placeholder to `discover()` — where **an explicit portArg outranks every other source** (`ctx.webServer.port`, `DSH_WEB_PORT`, the default). The generated script was therefore written with `const PORT = 3080` and `.daemon-port` was overwritten too. Anyone installed on a non-default port got a watchdog watching a port nothing served: permanently "unhealthy", restarting forever. Regeneration now reuses the `.daemon-port` written at install time, and only when that file is missing/unreadable (older installs) does it let `discover()` infer the live port instead of guessing 3080. **Installs that already hit this need an explicit `dsh_daemon_reinstall port=<yours>`** |
 | 0.1.33 | **0.1.x and 0.2.x** | Fixes "home resolution trusted the shell only ⇒ under dsh's managed shell `DSH_HOME` was lost and the watchdog was written into `$HOME/.dsh`": both `discover()` and `homeAndDshHome()` reverse-looked the home with `echo ${DSH_HOME:-$HOME/.dsh}`, but that shell is hosted by dsh's shell tool and does not guarantee the plugin process's env — reproduced inside `docker build`. Home resolution now prefers the process env (see the Chinese changelog for the full write-up) |
@@ -151,7 +152,8 @@ runs on any Node ≥ 18, no session required):
 
 ## Tools
 
-The plugin is Host-only and registers eight model-callable tools:
+The plugin ships a Host side plus one hand-written browser half (`lib/client.js`) and registers
+nine model-callable tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -162,6 +164,7 @@ The plugin is Host-only and registers eight model-callable tools:
 | `dsh_daemon_logs` | The detail entry point for a failed dsh web start: the tail of the web server's stdout/stderr log and of the watchdog log, plus the current `/health` code, web PID and launch age. Optional `lines` (default 50) and `source` (`all`/`web`/`watchdog`). Terminal equivalent: `dsh-daemon logs`. |
 | `dsh_daemon_start` | Clears the stopped flag, ensures the watchdog runs, launches the server if unhealthy. |
 | `dsh_daemon_stop` | Writes the stopped flag (watchdog will not restart), stops the daemon-managed server if one is running. Never touches the current session. |
+| `dsh_daemon_restart` | Restarts the daemon-managed `dsh web`. **This restarts the server hosting the current session**: the GUI disconnects and reconnects, the page reloads, and a turn in flight may be interrupted. Returns first; the watchdog `--restart` is spawned detached ~2 s later. |
 | `dsh_daemon_update` | Check for a newer version (`apply: false`, default) or download and apply it (`apply: true`). Also the manual entry point for major version changes. |
 
 ### Command line (`dsh-daemon`)
@@ -223,6 +226,53 @@ dsh-daemon logs — dsh web startup diagnostics
 - the log files are always at `$DSH_HOME/daemon/logs/dsh-web.log` (the web
   server's stdout/stderr — a startup crash is explained here) and
   `$DSH_HOME/daemon/logs/watchdog.log` (the watchdog's decisions).
+
+### Restart entry in the Web GUI (v0.1.37, issue #11)
+
+After a plugin update DSH often says a restart is required, but the Web GUI had no restart
+control, so the only way was a terminal and `dsh-daemon restart`. v0.1.37 ships three entries:
+
+1. A **"Restart DSH web" row in Settings → General → Updates**, provided by a hand-written
+   `lib/client.js` (closure factory + `window.__ModuleLoader__.load`, `require('react')` only,
+   **no build chain added**). The button confirms, `POST`s the route below, then polls
+   `/health` and reloads the page once the server is back (the login cookie is port-scoped
+   and survives).
+   > **This is the last release that needs a manual restart.** A new client row appears only
+   > after one entry rebuild; afterwards client-bundle updates are picked up by client-hmr's
+   > stat polling with no restart. On dsh builds without `dsh.client` support the control
+   > page remains the fallback.
+2. A bookmarkable **control page** at `http://127.0.0.1:<port>/dsh-daemon/ui`: one
+   self-contained HTML document (inline CSS, no external assets, no bare DOM injection) with
+   install/port/PID/monitoring status and a big restart button that reloads after recovery.
+   Both `dsh-daemon status` and `dsh_daemon_status` print:
+   `   Restart:  http://127.0.0.1:3080/dsh-daemon/ui  (browser UI; web GUI: Settings → General → Updates)`
+3. A **`dsh_daemon_restart` tool** — also "return first, restart detached ~2 s later", and its
+   description says plainly that it restarts the server hosting the current session.
+
+#### Routes and threat model
+
+- `POST /dsh-daemon/restart` and `GET /dsh-daemon/ui` both declare **`auth: 'required'`**:
+  only an authenticated GUI session carrying the DSH session cookie may call them (unlike the
+  cookie-less `/health` probe).
+- The restart route additionally performs a **strict same-origin comparison**: when `Origin`
+  is present it must equal this request's own `Host` (http/https, host/port compared
+  verbatim), otherwise `403`. It deliberately does **not** copy
+  `/dsh-daemon/command`'s "reject any Origin" guard — **browsers send `Origin` on same-origin
+  POSTs too**, so that guard would 403 the button itself.
+- A request with no `Origin` is allowed for one reason only: `auth: 'required'` still demands
+  the session cookie, and a browser cannot omit `Origin` from a cross-site POST.
+- The trigger is exactly the CLI's: `node <watchdog.js> --restart` spawned detached (the
+  watchdog owns the restart lock, pid/port bookkeeping and the health wait). Nothing here
+  signals dsh web directly — that would kill the process before the response flushes.
+- Missing `watchdog.js` → `409` + `dsh_daemon_install`; paused monitoring (`.daemon-stopped`)
+  → `409` + `dsh_daemon_start`; neither path spawns anything.
+- The control page escapes every interpolated value and sends CSP/nosniff headers; its
+  script only calls the same-origin `/health` and `/dsh-daemon/restart`.
+
+> Requires dsh's `webServer.register` (0.1.x / 0.2.x). On builds older than
+> `dsh-v0.2.2-rc.3` (no `WebAuthPolicy`) the `auth` declaration is ignored but the routes and
+> the control page still work; the client row only appears on dsh builds that support
+> `dsh.client`.
 
 ### State files (`$DSH_HOME/daemon/`, `$DSH_HOME` defaults to `~/.dsh`)
 
@@ -324,10 +374,45 @@ node test/startup-grace.test.js                 # startup grace: slow boot survi
 node test/restart-loop.test.js                  # adoption of an unmanaged listener + slow /health is tolerated
 node test/update-gate.test.js                   # dsh compatibility range gate + classified check failures
 node test/logs-command.test.js                  # 10s tick default + dsh-daemon logs / failure-path details pointer
+node test/restart-entry.test.js                 # #11: restart route (202/403/409, no spawn) + control page + client closure factory
 ```
 
 The harness runs the real plugin code with real bash/fs and invokes the tool
 for real.
+
+### v0.1.37 — restart entry in the Web GUI (issue #11)
+
+**Reported**: after a plugin update DSH says a restart is required, but the Web GUI has no
+restart button, so users must open a terminal and run `dsh-daemon restart`.
+
+**Shipped**:
+
+- `POST /dsh-daemon/restart` (`auth: 'required'`): strict same-origin comparison (`Origin`
+  must equal `Host`), answers `202 {ok, restarting, port, inMs}` first, then triggers the
+  generated watchdog's `--restart` detached ~500 ms later; not installed / paused returns
+  `409` with an actionable reason. **No second restart mechanism was added.**
+- `GET /dsh-daemon/ui`: a self-contained control page (inline CSS, HTML escaping, CSP) with
+  a status line and a button that reloads the page once `/health` recovers.
+- `lib/client.js` + `package.json`'s `dsh.client` / `exports`: the Settings → General →
+  Updates row. A hand-written closure factory requiring only `react`, no build chain; both
+  the factory body and `apply` are wrapped in `try/catch`, so a load failure degrades to
+  "not registered" instead of taking the host fiber (and `/health`) down.
+- A `dsh_daemon_restart` tool (returns first, restarts detached ~2 s later, and warns that it
+  restarts the server hosting the current session).
+- `status` / `dsh_daemon_status` print the control-page URL.
+
+**Test** `test/restart-entry.test.js` (added to `test:ci`): in a mocked ctx it covers
+202/403/409, "no spawn" (`DSH_DAEMON_TEST_SPAWN_LOG` seam — it never restarts anything), the
+control page's escaping, the client factory's `id` / `require` allow-list /
+`__ModuleLoader__.load`, and the `exports` resolution contract through a real `node_modules`
+tree (a missing `./package.json` makes client-modules throw
+`ERR_PACKAGE_PATH_NOT_EXPORTED` and fail the host fiber).
+
+**Known boundary**: a new client row needs one entry rebuild to appear — so installing
+0.1.37 still needs **one** restart (`dsh-daemon restart` or the control page); it is the last
+one, because later client-bundle updates are picked up by client-hmr automatically. On dsh
+builds older than `dsh-v0.2.2-rc.3` (no `WebAuthPolicy`) the routes and control page still
+work, the `auth` declaration is simply ignored.
 
 ### v0.1.35 — uptime on the healthy line
 

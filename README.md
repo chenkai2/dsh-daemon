@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.37 | **0.1.x 与 0.2.x** | 加 issue #11 的 **Web 重启入口**：① 设置 → 通用 → 更新 分组里一行「重启 DSH web」（手写 `lib/client.js` 闭包工厂，**不引入构建链**）；② 可收藏的控制页 `http://127.0.0.1:<port>/dsh-daemon/ui`；③ `POST /dsh-daemon/restart`（`auth: 'required'` + 严格同源校验），先回 `202`、约 500ms 后由 watchdog `--restart` 分离执行；④ `dsh_daemon_restart` 工具。`status` 与 `dsh_daemon_status` 都会打印控制页地址。**这一版是最后一次需要手动重启**；之后 client bundle 的更新由 client-hmr 轮询自动生效 |
 | 0.1.35 | **0.1.x 与 0.2.x** | `status` / `dsh_daemon_status` 的健康行加 **uptime**：`Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`。取的是本代 `WEB_STARTED`（每次 launch 与收养都会重置，所以它的年龄就是进程年龄），文件缺失（早期安装）时不显示，不编数字。两处共用同一个 `formatUptime()` 并按 `d`/`h`/`m`/`s` 取两级 |
 | 0.1.34 | **0.1.x 与 0.2.x** | 修 issue #9「插件升级自动生成新配置时没有复用安装时的端口，导致无限重启」：包升级后插件启动会按 `GEN_VERSION` 重生成 `watchdog.js`，那条路径把 `DEFAULT_PORT`（3080）当占位符传给了 `discover()`，而 `discover()` 里**显式 portArg 的优先级最高**（高过 `ctx.webServer.port`、`DSH_WEB_PORT`、默认值）⇒ 生成物被写成 `const PORT = 3080`、`.daemon-port` 也被覆写成 3080。装在非默认端口的用户于是被 watchdog 盯着一个没人在服务的端口 ⇒ 永远「不健康」⇒ 无限重启。现在重生成先读安装时写下的 `.daemon-port` 并原样复用；文件缺失/不可读（早期版本装的）才交给 `discover()` 从运行中的 web 推断，而不是猜 3080。**已中招的安装需显式 `dsh_daemon_reinstall port=<真实端口>`** |
 | 0.1.33 | **0.1.x 与 0.2.x** | 修「home 解析只信 shell ⇒ 在 dsh 的受管 shell 环境下丢掉 `DSH_HOME`，watchdog 被写进 `$HOME/.dsh`」：`discover()` 与 `homeAndDshHome()` 都用 `echo ${DSH_HOME:-$HOME/.dsh}` 反查 home，而那条 shell 由 dsh 的 shell 工具托管、不保证继承插件进程的 env —— `docker build` 里实测：镜像 `ENV DSH_HOME=/data1/.dsh`（同进程 `DSH_DAEMON_NO_SYSTEM=1` 生效），却把 watchdog 写成 `/root/.dsh/daemon/watchdog.js`，构建期断言随之失败。现在 home 与 dshHome **优先取 `process.env`**（`HOME`/`USERPROFILE`、`DSH_HOME`），shell 只作兜底；`discover()` 不再另抄一份反查，统一走 `homeAndDshHome()`。新增 `test/home-env-preference.test.js`：让 mock shell 故意丢掉 `DSH_HOME`/`HOME`，断言 watchdog 仍落在进程 env 的 `$DSH_HOME` 下 |
@@ -120,7 +121,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 
 ## 工具
 
-插件仅包含 Host 侧，注册 8 个可供模型调用的工具：
+插件包含 Host 侧 + 一个手写的浏览器半边（`lib/client.js`），注册 9 个可供模型调用的工具：
 
 | 工具 | 功能 |
 | --- | --- |
@@ -131,6 +132,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 | `dsh_daemon_logs` | dsh web 启动失败的明细入口：web 服务 stdout/stderr 日志尾部 + watchdog 日志尾部，附当前 `/health`、web PID 与本次启动时长。可选 `lines`（默认 50）与 `source`（`all`/`web`/`watchdog`）。终端等价命令 `dsh-daemon logs`。 |
 | `dsh_daemon_start` | 清除停止标记，确保 watchdog 运行，服务不健康时拉起。 |
 | `dsh_daemon_stop` | 写入停止标记（watchdog 不再重启），停止托管服务（若有）。绝不触碰当前会话。 |
+| `dsh_daemon_restart` | 重启 daemon 托管的 `dsh web`。**会重启当前会话所在的服务**：GUI 断开并重连、页面自动刷新，进行中的回合可能被中断。先返回，约 2s 后由 watchdog `--restart` 分离执行。 |
 | `dsh_daemon_update` | 检查新版本（默认 `apply: false`）或下载并应用（`apply: true`）。也是大版本变更的人工入口。 |
 
 ### 命令行（`dsh-daemon`）
@@ -181,6 +183,45 @@ dsh-daemon logs — dsh web startup diagnostics
 - 第一次诊断头先回答三个关键问题：`/health` 是否在服务、托管的 web PID 是否存活、本次启动多久（还在启动宽限期内就不算失败）；
 - 沙箱/无终端场景可用工具 `dsh_daemon_logs`（参数 `lines`、`source`）拿到同样的内容；
 - 日志文件位置固定：`$DSH_HOME/daemon/logs/dsh-web.log`（web 的 stdout/stderr，启动崩溃的原因就在这里）与 `$DSH_HOME/daemon/logs/watchdog.log`（watchdog 的决策过程）。
+
+### Web 里的重启入口（v0.1.37，issue #11）
+
+更新插件后 DSH 经常提示「需要重启」，但 Web GUI 没有重启按钮，只能开终端敲
+`dsh-daemon restart`。v0.1.37 把入口放到了三个地方：
+
+1. **设置 → 通用（General）→ 更新（Updates）** 分组里的一行「重启 DSH web」。
+   它由手写的 `lib/client.js` 提供（闭包工厂 + `window.__ModuleLoader__.load`，只
+   `require('react')`，**没有新增构建链**）。按钮先确认，再 `POST` 下面的路由，然后轮询
+   `/health`，服务恢复后自动刷新页面（登录态按 port-authority 保持）。
+   > **这一版是最后一次需要手动重启。** 新 client row 需要一次 entry 重建才会出现；
+   > 之后 client bundle 的更新由 client-hmr 的 stat 轮询自动生效，不再需要重启。
+   > 在没有 `dsh.client` 支持的旧 dsh 上，控制页仍是可用的兜底入口。
+2. **控制页** `http://127.0.0.1:<port>/dsh-daemon/ui`：自包含 HTML（内联 CSS、无外部资源、
+   不做裸 DOM 注入），显示安装/端口/PID/监控状态，一个「重启 dsh web」按钮，恢复后自动刷新。
+   可收藏。`dsh-daemon status` 与 `dsh_daemon_status` 都会打印：
+   `   Restart:  http://127.0.0.1:3080/dsh-daemon/ui  (browser UI; web GUI: Settings → General → Updates)`
+3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 2s 后分离重启」，描述里明确写了
+   会重启当前会话所在的服务。
+
+#### 路由与安全模型
+
+- `POST /dsh-daemon/restart` 与 `GET /dsh-daemon/ui` 都声明 **`auth: 'required'`**：只有带
+  DSH 会话 cookie 的已认证 GUI 会话能调用（不是像 `/health` 那样的匿名路由）。
+- 重启路由额外做**严格同源比较**：请求带 `Origin` 时，只允许它与本请求的 `Host` 完全一致
+  （scheme 为 http/https，host/port 逐字比较），否则 `403`。**不能照抄**
+  `/dsh-daemon/command` 的「带 Origin 就 403」守卫 —— 浏览器对**同源 POST 也会带 `Origin`**。
+- 不带 `Origin` 的请求会被放行，原因只有一条：`auth: 'required'` 已经要求会话 cookie，
+  而浏览器无法在跨站 POST 中省略 `Origin`。
+- 触发方式与 CLI 完全相同：分离执行 `node <watchdog.js> --restart`（watchdog 自己持有重启锁、
+  pid/端口簿记与健康等待），**不会**在 handler 里直接杀进程 —— 否则响应还没写完进程就没了。
+- 未安装（没有 `watchdog.js`）→ `409` + `dsh_daemon_install`；监控已暂停（`.daemon-stopped`）
+  → `409` + `dsh_daemon_start`；两种情况都不会 spawn。
+- 控制页对所有插值做 HTML 转义，并带 CSP 与 `nosniff`；脚本只请求同源的 `/health` 与
+  `/dsh-daemon/restart`。
+
+> 需要 dsh 暴露 `webServer.register`（0.1.x / 0.2.x 均可用）。在 dsh < `0.2.2-rc.3` 这类没有
+> `WebAuthPolicy` 的构建上，`auth` 声明会被忽略，但路由与控制页仍可用；client row 只在支持
+> `dsh.client` 的 dsh 上出现。
 
 ### 状态文件（`$DSH_HOME/daemon/`，`$DSH_HOME` 默认为 `~/.dsh`）
 
@@ -263,9 +304,39 @@ node test/logs-command.test.js                  # 10s tick 默认值 + dsh-daemo
 node test/restart-loop.test.js                  # 收养未托管实例 + 慢 /health 不再误杀
 node test/home-env-preference.test.js           # 受管 shell 丢 DSH_HOME 时 home 仍取进程 env
 node test/update-gate.test.js                   # dsh 兼容区间门禁 + 更新失败分类
+node test/restart-entry.test.js                 # #11：重启路由（202/403/409、无 spawn）+ 控制页 + client 闭包工厂
 ```
 
 测试驱动运行真实插件代码（真实 bash/fs），并真实调用工具。
+
+### v0.1.37 — Web 里的重启入口（issue #11）
+
+**现场**：更新插件后 DSH 提示需要重启，但 Web GUI 没有重启按钮，用户只能打开终端执行
+`dsh-daemon restart`。
+
+**交付**：
+
+- `POST /dsh-daemon/restart`（`auth: 'required'`）：严格同源比较（`Origin` 与 `Host` 一致），
+  先回 `202 {ok, restarting, port, inMs}`，约 500ms 后由生成的 watchdog `--restart` 分离执行；
+  未安装 / 已暂停回 `409` + 可操作原因。**没有**新增第二套重启机制。
+- `GET /dsh-daemon/ui`：自包含控制页（内联 CSS、HTML 转义、CSP），按钮 + 状态行，
+  `/health` 恢复后自动刷新。
+- `lib/client.js` + `package.json` 的 `dsh.client` / `exports`：设置 → 通用 → 更新 里的
+  「重启 DSH web」一行。手写闭包工厂，只 `require('react')`，无构建链；工厂体与 `apply`
+  都包了 `try/catch`，加载失败只会退化成「不注册」，不会拖垮 host fiber（`/health` 不受影响）。
+- `dsh_daemon_restart` 工具（先返回、约 2s 后分离重启；描述明确警告会断开当前会话）。
+- `status` / `dsh_daemon_status` 打印控制页地址。
+
+**测试** `test/restart-entry.test.js`（已进 `test:ci`）：mock ctx 内验证 202 / 403 / 409、
+无 spawn（`DSH_DAEMON_TEST_SPAWN_LOG` 测试缝，绝不重启任何东西）、控制页转义、client 闭包
+工厂的 `id` / `require` 白名单 / `__ModuleLoader__.load`，以及 `exports` 经真实
+`node_modules` 的解析契约（缺 `./package.json` 会让 client-modules 抛
+`ERR_PACKAGE_PATH_NOT_EXPORTED`，进而拖垮 host fiber）。
+
+**已知边界**：新 client row 需要一次 entry 重建才会出现 —— 所以 0.1.37 安装后仍需重启**一次**
+（`dsh-daemon restart` 或控制页）；**这是最后一次**，之后 client bundle 的更新由 client-hmr
+自动生效。在 dsh < `dsh-v0.2.2-rc.3`（没有 `WebAuthPolicy`）的构建上，路由与控制页仍可用，
+只是 `auth` 声明被忽略。
 
 ### v0.1.35 — 健康行显示 uptime
 
