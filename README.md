@@ -324,7 +324,10 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
   `/health` 恢复后自动刷新。
 - `lib/client.js` + `package.json` 的 `dsh.client` / `exports`：设置 → 通用 → 更新 里的
   「重启 DSH web」一行。手写闭包工厂，只 `require('react')`，无构建链；工厂体与 `apply`
-  都包了 `try/catch`，加载失败只会退化成「不注册」，不会拖垮 host fiber（`/health` 不受影响）。
+  都包了 `try/catch`，**浏览器侧**失败只会退化成「这一行不注册」（不可能影响 host 或 `/health`）。
+  **host 侧**风险来自清单解析：`dsh.client` 非法或缺少 `exports["./client"]` 时 client-modules
+  的 `resolveMeta` 直接 throw，且 core 没有 try/catch —— 那条链路靠「清单正确 + 解析契约测试」
+  保证，运行期 catch 对它无效。
 - `dsh_daemon_restart` 工具（先返回、约 2s 后分离重启；描述明确警告会断开当前会话）。
 - `status` / `dsh_daemon_status` 打印控制页地址。
 

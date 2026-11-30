@@ -396,8 +396,12 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
   a status line and a button that reloads the page once `/health` recovers.
 - `lib/client.js` + `package.json`'s `dsh.client` / `exports`: the Settings → General →
   Updates row. A hand-written closure factory requiring only `react`, no build chain; both
-  the factory body and `apply` are wrapped in `try/catch`, so a load failure degrades to
-  "not registered" instead of taking the host fiber (and `/health`) down.
+  the factory body and `apply` are wrapped in `try/catch`, so a **browser-side** failure
+  degrades to "this row is not registered" (it cannot affect the host or `/health`). The
+  **host-side** risk is manifest parsing: an invalid `dsh.client`, or a missing
+  `exports["./client"]`, makes client-modules' `resolveMeta` throw and core has no
+  try/catch — that path is guarded by manifest correctness plus the exports-resolution
+  contract test, not by a runtime catch.
 - A `dsh_daemon_restart` tool (returns first, restarts detached ~2 s later, and warns that it
   restarts the server hosting the current session).
 - `status` / `dsh_daemon_status` print the control-page URL.
