@@ -267,6 +267,40 @@ node test/update-gate.test.js                   # dsh 兼容区间门禁 + 更�
 
 测试驱动运行真实插件代码（真实 bash/fs），并真实调用工具。
 
+### 运行测试（`test/run-suite.js`）
+
+```bash
+npm test                                      # 全量：harness 先行 + 全部 test/*.test.js
+npm run test:ci                               # CI / 发布门禁：跳过 startup-grace、restart-loop、update-gate、harness
+node test/run-suite.js --list                 # 只打印计划，一个都不跑（两种模式都支持）
+node test/run-suite.js --ci --only web-auth   # 只跑路径含该子串的文件，本地迭代用
+node test/run-suite.js --timeout 600000       # 单文件超时，默认 15 分钟
+```
+
+**为什么不再用 `&&` 串。** 以前的 `test` / `test:ci` 是两条很长的
+`node a.test.js && node b.test.js && …`。`&&` 在**第一个**失败（或 flaky）的文件处就中断，
+后面的文件一个都不跑——日志看着像"跑完了全套"，实际上某个 PR 自己的新用例根本没执行过
+（这个仓库的评审轮里就发生过：`web-auth-refresh` 一次抖动让 `restart-entry` /
+`health-route-auth` / `pluginless-health` 全部没跑）。`.github/workflows/publish.yml`
+跑的正是这条命令，所以一次抖动就等于一次红色发布。
+
+`test/run-suite.js` 把每个文件放进**自己的子进程**，逐条打印 `PASS` / `FAIL (exit N)` /
+`TIMEOUT`，**失败也继续**，最后给一张（文件、耗时、结果）汇总表，任意一条不过就以非 0 退出。
+单文件超时（默认 15 分钟，`--timeout`）按**进程组** kill，测试自己拉起的 watchdog /
+`dsh web` 不会被留在机器上。
+
+**新增用例不需要改任何脚本**：把 `test/<名字>.test.js` 丢进 `test/` 就会被发现（`*.test.js`
+排序执行，`test/harness.js` 作为全量模式的特殊第一步）。模式差异只写在 runner 顶部的一张
+跳过表里，每条都带一行原因；`--list` 会把原因一起打出来。
+
+**端口不再写死。** `test/lib/port.js` 的 `pickPort(preferred)` 优先用原来的号，被占用就向
+内核要一个临时端口再交给被测进程。所以同一台机器**同时跑两套测试不会互撞**——外部全局锁
+因此退化成"避免抢 CPU"的可选项，而不是正确性前提。
+
+runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）：临时造一批
+通过/失败/崩溃/挂死的假测试文件，断言"失败之后仍然继续执行、汇总计数正确、超时报
+`TIMEOUT`、`--list` 只打印计划"。
+
 ### v0.1.35 — 健康行显示 uptime
 
 ```
