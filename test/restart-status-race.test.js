@@ -43,6 +43,7 @@ const watchdogPidFile = path.join(daemonDir, '.dsh-watchdog.pid');
 const requestFile = path.join(daemonDir, '.daemon-restart.request');
 const statusFile = path.join(daemonDir, '.daemon-restart.status');
 const statusLockFile = path.join(daemonDir, '.daemon-restart.status.lock');
+const spawnSidecar = path.join(daemonDir, '.daemon-restart.spawn');
 const restartLockFile = path.join(daemonDir, '.daemon-restart.lock');
 const spawnLog = path.join(tmp, 'spawn.log');
 const PORT = 3193;
@@ -132,10 +133,21 @@ function disarm() { intercept = null; }
 // ---- plugin harness (same shapes as test/restart-entry.test.js) ------------
 const routes = new Map();
 const tools = [];
-function makeCtx() {
+function makeCtx(routeMap, toolList, opts) {
+  const routeSink = routeMap || routes;
+  const toolSink = toolList || tools;
+  const custom = opts || {};
   const shell = {
     resolve(request) { return Object.assign({}, request, { workdir: process.cwd(), timeoutMs: request.timeoutMs || 30000 }); },
     async run(spec) {
+      // The no-node:fs instance must never execute anything: its `spawn` call
+      // takes the shell-launcher ladder (there is no child_process module to
+      // use), so the mock answers the `command -v` probes and records the rest.
+      if (custom.noExec) {
+        custom.commands.push(spec.command);
+        const probe = /^command -v ([a-z0-9]+) 2>\/dev\/null$/.exec(spec.command);
+        return { exitCode: 0, stdout: { text: probe ? '/usr/bin/' + probe[1] : '' }, stderr: { text: '', truncated: false } };
+      }
       let stdout = '', stderr = '', exitCode = 0;
       try {
         stdout = execFileSync('/bin/bash', ['-c', spec.command], {
@@ -162,10 +174,10 @@ function makeCtx() {
   return {
     shell, fs: fsMock,
     timer: { timeout: (ms) => sleep(ms), interval(fn, ms) { const id = setInterval(fn, ms); return () => clearInterval(id); } },
-    webServer: { port: PORT, register(route) { routes.set(route.path, route); return () => { routes.delete(route.path); }; } },
+    webServer: { port: PORT, register(route) { routeSink.set(route.path, route); return () => { routeSink.delete(route.path); }; } },
     agents: { list: () => [] }, jobs: { list: () => [] },
     sandboxPolicy: { resolve: (r) => ({ mode: (r && r.mode) || 'danger-full-access', workspaceRoot: process.cwd() }) },
-    tools: { register(def) { tools.push(def); return () => {}; } },
+    tools: { register(def) { toolSink.push(def); return () => {}; } },
     get(name) { return this[name]; },
     on() { return () => {}; },
     effect(fn) { const r = fn(); return typeof r === 'function' ? r : () => {}; },
@@ -199,13 +211,13 @@ async function postRestart() {
   const res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', HOST));
   return { res, body: JSON.parse(res.body || '{}') };
 }
-async function getStatus(nonce) {
-  const res = await call(routes.get('/dsh-daemon/restart-status'),
+async function getStatus(nonce, routeMap) {
+  const res = await call((routeMap || routes).get('/dsh-daemon/restart-status'),
     fakeReq('GET', { host: HOST.host, url: '/dsh-daemon/restart-status?nonce=' + encodeURIComponent(nonce) }));
   return { res, body: JSON.parse(res.body || '{}') };
 }
 function removeState() {
-  for (const f of [statusFile, requestFile, restartLockFile, statusLockFile]) {
+  for (const f of [statusFile, requestFile, restartLockFile, statusLockFile, spawnSidecar]) {
     try { fs.unlinkSync(f); } catch (e) { /* absent */ }
   }
 }
@@ -299,6 +311,24 @@ async function waitSpawnResult(ms) {
       hasLock && lockOut === null && Date.now() - lockStart >= 40, 'out=' + lockOut + ' ms=' + (Date.now() - lockStart));
     try { fs.unlinkSync(statusLockFile); } catch (e) { /* already gone */ }
 
+    // Releasing must be OWNERSHIP-CHECKED. A holder that stalled past the TTL
+    // has lost its lease and the reclaimer may already be inside the section; an
+    // unconditional unlink there would hand the lock to the next writer while
+    // the reclaimer is still writing — the two-writers-interleaving defect the
+    // lock exists to prevent.
+    const foreign = String(Date.now()) + ':' + String(process.pid) + ':reclaimer';
+    const lease = withLock(200, () => {
+      // The reclaim lands mid-section: the file now belongs to someone else.
+      realWriteFileSync(statusLockFile, foreign, 'utf8');
+      return 'body';
+    });
+    check('a holder that lost its lease does NOT delete the new owner\'s lock',
+      hasLock && lease === 'body'
+      && fs.existsSync(statusLockFile) && realReadFileSync(statusLockFile, 'utf8').trim() === foreign,
+      'body=' + lease + ' exists=' + fs.existsSync(statusLockFile)
+      + ' content=' + (function () { try { return realReadFileSync(statusLockFile, 'utf8').trim(); } catch (e) { return '<gone>'; } })());
+    try { fs.unlinkSync(statusLockFile); } catch (e) { /* already gone */ }
+
     // The generated watchdog must parse with the new helpers inlined, and must
     // actually take the status lock (otherwise the cross-process half is moot).
     check('__test exposes watchdogScript', typeof t.watchdogScript === 'function');
@@ -314,6 +344,66 @@ async function waitSpawnResult(ms) {
       wgText.indexOf('function mergeRestartStatus(') !== -1
       && wgText.indexOf('function withRestartStatusLock(') !== -1
       && /function markRestartStatus\(nonce, phase, extra\)[\s\S]{0,1200}withRestartStatusLock\(FS, RESTART_STATUS_LOCK/.test(wgText));
+
+    // ---- 0b. the no-node:fs deployment never touches the record -----------
+    // The dynamic-sandbox form of this plugin has no node:fs at all, so it can
+    // take no lock. In a real-fs deployment the watchdog owns the SAME status
+    // path, so an unlocked read-modify-write there would bring the regression
+    // straight back. The branch must therefore keep the spawn diagnostic out of
+    // the record entirely: a sidecar file, and byte-for-byte no status write.
+    const dynRoutes = new Map();
+    const dynCommands = [];
+    const dynCtx = makeCtx(dynRoutes, [], { noExec: true, commands: dynCommands });
+    const dynSrc = fs.readFileSync(path.join(root, 'lib', 'index.js'), 'utf8');
+    // Thsi is exactly how test/harness.js runs DYNAMIC=1: the file is a function
+    // body, so `require`, `module` and therefore node:fs are all absent.
+    const dyn = new Function('ctx', 'harness', dynSrc)(dynCtx, {
+      defineTool(def) { return def; },
+      registerTool() { return () => {}; },
+    });
+    await dyn.apply(dynCtx);
+    check('[no-fs] the dynamic-sandbox instance registered the restart routes',
+      dynRoutes.has('/dsh-daemon/restart') && dynRoutes.has('/dsh-daemon/restart-status'));
+    async function postNoFs() {
+      const res = await call(dynRoutes.get('/dsh-daemon/restart'), fakeReq('POST', HOST));
+      return { res, body: JSON.parse(res.body || '{}') };
+    }
+
+    removeState(); disarm();
+    const noFsFirst = await postNoFs();
+    check('[no-fs] the restart route still accepts the request (202 + nonce)',
+      noFsFirst.res.statusCode === 202 && !!noFsFirst.body.nonce, noFsFirst.res.statusCode + ' ' + noFsFirst.res.body);
+    const requestedBytes = realReadFileSync(statusFile, 'utf8');
+    const sawSidecar = await waitFor(() => fs.existsSync(spawnSidecar), 4000);
+    await sleep(60);
+    const statusAfterNoFs = realReadFileSync(statusFile, 'utf8');
+    check('[no-fs] the status record is BYTE-FOR-BYTE unchanged after the spawn result',
+      sawSidecar && statusAfterNoFs === requestedBytes,
+      'before=' + requestedBytes + ' after=' + statusAfterNoFs);
+    let noFsSidecar = null;
+    try { noFsSidecar = JSON.parse(realReadFileSync(spawnSidecar, 'utf8')); } catch (e) { /* missing */ }
+    check('[no-fs] the spawn diagnostic went to the sidecar, keyed by this nonce',
+      !!noFsSidecar && noFsSidecar.nonce === noFsFirst.body.nonce
+      && !!noFsSidecar.spawn && noFsSidecar.spawn.ok === true, JSON.stringify(noFsSidecar));
+    const noFsStatus = await getStatus(noFsFirst.body.nonce, dynRoutes);
+    check('[no-fs] the status route joins the sidecar back in (same reading of the outcome)',
+      noFsStatus.body.phase === 'requested' && !!noFsStatus.body.spawn && noFsStatus.body.spawn.ok === true,
+      JSON.stringify(noFsStatus.body));
+
+    // The watchdog may advance the record while the fast path is still spawning.
+    removeState(); disarm();
+    const noFsSecond = await postNoFs();
+    check('[no-fs] the second request was accepted', noFsSecond.res.statusCode === 202, noFsSecond.res.body);
+    writeStatusAtomic(Object.assign({}, readStatus() || {}, { phase: 'healthy', gen: 7 }));
+    const sawSecondSidecar = await waitFor(() => {
+      try { return JSON.parse(realReadFileSync(spawnSidecar, 'utf8')).nonce === noFsSecond.body.nonce; } catch (e) { return false; }
+    }, 4000);
+    await sleep(60);
+    const noFsAdvanced = readStatus() || {};
+    check('[no-fs] a watchdog advance is never rolled back by the spawn result (phase stays healthy)',
+      noFsAdvanced.phase === 'healthy', JSON.stringify(noFsAdvanced));
+    check('[no-fs] ...and the diagnostic still exists (advance or not)',
+      sawSecondSidecar && String(noFsAdvanced.gen) === '7', 'sidecar=' + sawSecondSidecar);
 
     // ---- 1. the reported interleaving: a stale spawn result must not win ---
     // The watchdog advanced the record to `consumed` inside the spawn path's
@@ -421,6 +511,47 @@ async function waitSpawnResult(ms) {
     check('no status lock is left behind after the rounds', !fs.existsSync(statusLockFile));
 
     // ---- 4. missing / corrupt status file: no throw, no stuck state ------
+    // ---- 3b. a dropped `requested` write must not answer 202 --------------
+    // If the record cannot be written, the caller would poll a nonce the server
+    // never stores, get a 409 for its own request and sit on "superseded"
+    // forever. Refuse the request instead: 503, no request file, no spawn.
+    removeState(); disarm();
+    realWriteFileSync(statusLockFile, String(Date.now()) + ':' + String(process.pid), 'utf8');
+    const spawnsBeforeRefusal = spawnRecords().length;
+    const refused = await postRestart();
+    check('[503] a held status lock makes the route refuse instead of lying 202',
+      refused.res.statusCode === 503 && refused.body.action === 'retry'
+      && /not writable/i.test(String(refused.body.error)),
+      refused.res.statusCode + ' ' + refused.res.body);
+    check('[503] nothing was armed: no request file and no spawn',
+      !fs.existsSync(requestFile) && spawnRecords().length === spawnsBeforeRefusal,
+      'request=' + fs.existsSync(requestFile) + ' spawns=' + spawnRecords().length + '/' + spawnsBeforeRefusal);
+    try { fs.unlinkSync(statusLockFile); } catch (e) { /* already gone */ }
+
+    // ---- 3c. 409 mismatch: only a genuinely NEWER record is "superseded" --
+    // `superseded:false` means the record holds no newer nonce than mine, i.e.
+    // my own `requested` write never landed: unknown → the client degrades with
+    // a reload instead of a dead-end line that never refreshes.
+    removeState();
+    const askedNonce = String(Date.now()) + '-asked';
+    writeStatusAtomic({
+      nonce: String(Date.now() - 60000) + '-older', phase: 'healthy',
+      at: new Date().toISOString(), port: PORT,
+    });
+    const olderOwner = await getStatus(askedNonce);
+    check('[409] a record OLDER than my nonce is not reported as superseded',
+      olderOwner.res.statusCode === 409 && olderOwner.body.superseded === false,
+      olderOwner.res.statusCode + ' ' + olderOwner.res.body);
+    writeStatusAtomic({
+      nonce: String(Date.now() + 60000) + '-newer', phase: 'requested',
+      at: new Date().toISOString(), port: PORT,
+    });
+    const newerOwner = await getStatus(askedNonce);
+    check('[409] a record NEWER than my nonce is reported as superseded',
+      newerOwner.res.statusCode === 409 && newerOwner.body.superseded === true,
+      newerOwner.res.statusCode + ' ' + newerOwner.res.body);
+
+    // ---- 4. missing / corrupt status file: no throw, no stuck state ------
     removeState(); disarm();
     let posted = await postRestart();
     fs.unlinkSync(statusFile); // the record vanishes before the spawn result
@@ -452,5 +583,6 @@ async function waitSpawnResult(ms) {
 
   console.log('');
   if (failures > 0) { console.error('restart-status-race tests FAILED (' + failures + ')'); process.exit(1); }
-  console.log('restart-status-race tests passed (phase monotonic, terminal sticky, spawn result never regresses, lock released)');
+  console.log('restart-status-race tests passed (phase monotonic, terminal sticky, spawn result never regresses, '
+    + 'lock released only by its owner, no-fs sidecar, 503 on an unwritable record)');
 })().catch((e) => { console.error('restart-status-race tests crashed: ' + (e && e.stack || e)); process.exit(1); });

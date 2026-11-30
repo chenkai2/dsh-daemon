@@ -451,12 +451,12 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
         const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('superseded') : null;
         return !!plan && plan.reload === false && plan.detail.indexOf('接管') !== -1;
       })());
-    async function runSupersededWatch() {
+    async function runSupersededWatch(body) {
       let at = 0; const queue = []; const done = [];
       t.watchRestart({ nonce: 'old', started: 0, timeoutMs: 600000 }, {
         now: () => at,
         setTimeout: (fn) => { queue.push(fn); },
-        fetch: () => Promise.resolve({ status: 409, json: () => Promise.resolve({ ok: false, phase: 'mismatch' }) }),
+        fetch: () => Promise.resolve({ status: 409, json: () => Promise.resolve(body || { ok: false, phase: 'mismatch' }) }),
         onUpdate: () => {},
         onDone: (o) => done.push(o),
       });
@@ -468,6 +468,18 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('status flow: a 409 nonce mismatch is terminal (superseded), not a retry loop',
       supersededWatch.done.length === 1 && supersededWatch.done[0] === 'superseded' && supersededWatch.queued === 0,
       JSON.stringify(supersededWatch));
+    // Same status code, different cause: the server says the record holds NO
+    // newer nonce than ours, so our own `requested` write never landed. The row
+    // must degrade to a reload ("outcome unknown"), never dead-end as superseded.
+    const unknownWatch = await runSupersededWatch({ ok: false, phase: 'mismatch', superseded: false });
+    check('status flow: a 409 with superseded:false is UNKNOWN (reloads), not superseded',
+      unknownWatch.done.length === 1 && unknownWatch.done[0] === 'unknown' && unknownWatch.queued === 0,
+      JSON.stringify(unknownWatch));
+    check('the outcome plan treats an unknown outcome as a reload (never a silent dead end)',
+      (function () {
+        const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('unknown') : null;
+        return !!plan && plan.reload === true && plan.detail.indexOf('结果未知') !== -1;
+      })());
 
     // ---- control-page inline script: extracted and driven for real --------
     fs.mkdirSync(daemonDir, { recursive: true });
@@ -537,7 +549,10 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
           }
           if (url.indexOf('/dsh-daemon/restart-status') === 0) {
             if (pageOpts.status409) {
-              return Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ ok: false, phase: 'mismatch' }) });
+              return Promise.resolve({
+                ok: false, status: 409,
+                json: () => Promise.resolve(pageOpts.status409Body || { ok: false, phase: 'mismatch' }),
+              });
             }
             const phase = pageOpts.phases[Math.min(statusIndex, pageOpts.phases.length - 1)];
             statusIndex += 1;
@@ -635,6 +650,20 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     });
     check('page: a 409 nonce mismatch is terminal and says another restart took over',
       !supersededPage.error && supersededPage.reloads === 0 && supersededPage.msg.indexOf('接管') !== -1, supersededPage.msg || supersededPage.error);
+    // `superseded:false` = the record holds no newer nonce than mine, i.e. MY
+    // `requested` write never landed. That is "outcome unknown", and unknown MUST
+    // still reload — a dead-end "superseded" line would never refresh and would
+    // hide a restart that may well have run.
+    const unknownPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-unknown', pollTimeoutMs: 600000 },
+      phases: ['requested'], confirms: [true],
+      status409: true, status409Body: { ok: false, phase: 'mismatch', superseded: false },
+    });
+    check('page: a 409 with superseded:false degrades to a reload (unknown), not a dead end',
+      !unknownPage.error && unknownPage.reloads === 1
+      && unknownPage.msg.indexOf('结果未知') !== -1 && unknownPage.msg.indexOf('接管') === -1,
+      JSON.stringify({ reloads: unknownPage.reloads, msg: unknownPage.msg, error: unknownPage.error }));
     const degradedPage = await runPage({
       activity: { agentsRunning: 0, jobsRunning: 0 },
       post: { ok: true, nonce: 'page-degraded', pollTimeoutMs: 1500, fallback: false },
