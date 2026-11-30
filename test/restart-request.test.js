@@ -31,6 +31,8 @@ const watchdogLog = path.join(logDir, 'watchdog.log');
 const requestFile = path.join(daemonDir, '.daemon-restart.request');
 const statusFile = path.join(daemonDir, '.daemon-restart.status');
 const lockFile = path.join(daemonDir, '.daemon-restart.lock');
+const watchdogPidFile = path.join(daemonDir, '.dsh-watchdog.pid');
+const webPidFile = path.join(daemonDir, '.dsh-web.pid');
 const webMarker = path.join(tmp, 'fake-web.events');
 const fakeDir = path.join(tmp, 'fake-dsh');
 const fakeBin = path.join(fakeDir, 'lib', 'bin.js');
@@ -120,15 +122,26 @@ function makeCtx(registered) {
 
 let fakeWeb = null;
 let resident = null;
+function pidAlive(pid) {
+  try { process.kill(Number(pid), 0); return true; } catch (e) { return false; }
+}
+function listeningPids() {
+  try {
+    return execFileSync('/bin/bash', ['-c', "lsof -ti :" + PORT + " -sTCP:LISTEN 2>/dev/null"], { encoding: 'utf8' })
+      .split('\n').map((s) => s.trim()).filter(Boolean).map(Number);
+  } catch (e) { return []; }
+}
 function reap() {
   try { if (resident) resident.kill('SIGTERM'); } catch (e) { /* gone */ }
   try { if (fakeWeb) fakeWeb.kill('SIGTERM'); } catch (e) { /* gone */ }
-  try {
-    execFileSync('/bin/bash', ['-c',
-      "lsof -ti :" + PORT + " -sTCP:LISTEN 2>/dev/null; pgrep -f '" + tmp + "' 2>/dev/null"], { encoding: 'utf8' })
-      .split('\n').map((s) => s.trim()).filter(Boolean)
-      .forEach((pid) => { try { process.kill(Number(pid), 'SIGKILL'); } catch (e) { /* gone */ } });
-  } catch (e) { /* nothing */ }
+  const pids = [];
+  for (const f of [watchdogPidFile, webPidFile]) {
+    try { const n = Number(fs.readFileSync(f, 'utf8').trim()); if (n > 0) pids.push(n); } catch (e) { /* absent */ }
+  }
+  pids.push(...listeningPids());
+  for (const pid of Array.from(new Set(pids))) {
+    try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ }
+  }
 }
 
 (async () => {
@@ -157,11 +170,20 @@ function reap() {
     // Wait until every install-spawned process is actually gone: a late watchdog
     // would boot after we arm the request and clear it as "left over".
     reap();
+    // The installer starts the watchdog asynchronously; its pid file can appear
+    // AFTER install returns. Kill on every poll until no install process is left.
     const settled = await waitFor(() => {
-      try {
-        return execFileSync('/bin/bash', ['-c', "pgrep -f '" + tmp + "' 2>/dev/null"], { encoding: 'utf8' }).trim() === '';
-      } catch (e) { return true; }
-    }, 10000);
+      const pids = [];
+      for (const f of [watchdogPidFile, webPidFile]) {
+        try { const n = Number(fs.readFileSync(f, 'utf8').trim()); if (n > 0) pids.push(n); } catch (e) { /* absent */ }
+      }
+      pids.push(...listeningPids());
+      let anyAlive = false;
+      for (const pid of Array.from(new Set(pids))) {
+        if (pidAlive(pid)) { anyAlive = true; try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ } }
+      }
+      return !anyAlive && listeningPids().length === 0;
+    }, 15000);
     check('install-spawned watchdog/web processes are gone before the test instances', settled);
     await sleep(300);
     check('install generated the watchdog script', fs.existsSync(watchdogJs));
@@ -171,7 +193,10 @@ function reap() {
     fakeWeb = spawn(process.execPath, [fakeBin, 'web', '--port', String(PORT), '--no-open'], {
       env: Object.assign({}, process.env), stdio: 'ignore', detached: true,
     });
-    check('fake web started by the test', await waitFor(() => starts() === 1, 10000));
+    const markerFor = (pid) => {
+      try { return fs.readFileSync(webMarker, 'utf8').split('\n').some((l) => l === 'start ' + pid); } catch (e) { return false; }
+    };
+    check('fake web started by the test', await waitFor(() => markerFor(fakeWeb.pid), 10000));
     fs.writeFileSync(path.join(daemonDir, '.dsh-web.pid'), String(fakeWeb.pid), 'utf8');
     // Old enough that MIN_RESTART_GAP_MS (15s) does not refuse the first restart.
     fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 60000), 'utf8');
@@ -181,10 +206,15 @@ function reap() {
       env: Object.assign({}, process.env, { DSH_DAEMON_AUTH_WAIT: '1', DSH_DAEMON_OPEN_BROWSER: '0' }),
       stdio: 'ignore', detached: true,
     });
-    const booted = await waitFor(() => logText().slice(logBeforeResident).indexOf('web server already healthy') !== -1, 15000);
+    const booted = await waitFor(() => {
+      const tail = logText().slice(logBeforeResident);
+      return tail.indexOf('watchdog started (PID ' + resident.pid) !== -1
+        && tail.indexOf('web server already healthy') !== -1;
+    }, 15000);
     check('resident watchdog boots and adopts the healthy web', booted, logText().slice(-500));
 
     // ---- (a) one request => exactly one restart ---------------------------
+    fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 60000), 'utf8');
     const before = starts();
     fs.writeFileSync(requestFile, JSON.stringify({ nonce: 'req1', port: PORT, at: Date.now(), source: 'test' }), 'utf8');
     const consumed = await waitFor(() => logText().indexOf('nonce=req1') !== -1, 20000);
@@ -246,6 +276,50 @@ function reap() {
     check('a request for another port is dropped, not restarted',
       await waitFor(() => logText().indexOf('dropped a request for port 3999') !== -1, 8000)
       && starts() === startsAfterReq2 && !fs.existsSync(requestFile));
+    // ---- a fresh (<15s) generation reports skipped, never fake-healthy ----
+    fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now()), 'utf8');
+    const beforeSkip = starts();
+    fs.writeFileSync(requestFile, JSON.stringify({ nonce: 'skip1', port: PORT, at: Date.now(), source: 'test' }), 'utf8');
+    fs.writeFileSync(statusFile, JSON.stringify({ nonce: 'skip1', phase: 'requested', at: new Date().toISOString(), port: PORT }), 'utf8');
+    const skipped = await waitFor(() => {
+      const st = readJson(statusFile);
+      return !!st && st.nonce === 'skip1' && st.phase === 'skipped';
+    }, 15000);
+    check('a fresh (<15s) generation reports skipped, not healthy, and does not restart',
+      skipped && starts() === beforeSkip && !fs.existsSync(requestFile),
+      'status=' + JSON.stringify(readJson(statusFile)) + ' starts=' + beforeSkip + '->' + starts());
+    check('the skipped outcome is logged honestly',
+      await waitFor(() => logText().indexOf('a dsh web was launched less than 15s ago') !== -1, 5000));
+
+    // ---- a nonce containing path separators is rejected, never renamed ----
+    const beforeBad = starts();
+    fs.writeFileSync(requestFile, JSON.stringify({ nonce: '../evil', port: PORT, at: Date.now(), source: 'test' }), 'utf8');
+    fs.writeFileSync(statusFile, JSON.stringify({ nonce: '../evil', phase: 'requested', at: new Date().toISOString(), port: PORT }), 'utf8');
+    check('an invalid nonce is rejected without restarting or escaping the state dir',
+      await waitFor(() => logText().indexOf('invalid nonce') !== -1, 8000)
+      && starts() === beforeBad && !fs.existsSync(requestFile)
+      && !fs.existsSync(path.join(daemonDir, 'evil')) && !fs.existsSync(path.join(tmp, 'evil')));
+
+    // ---- an aged request is NOT dropped while a live owner holds the lock --
+    // pid reuse can keep a dead owner's lock "held" until its 120s TTL; a request
+    // older than the old 90s TTL must survive and run once the lock is free.
+    fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 60000), 'utf8');
+    await sleep(8000); // clear MIN_RESTART_GAP_MS since the last real launch
+    const beforeHeld = starts();
+    fs.writeFileSync(lockFile, String(Date.now()) + ':' + String(process.pid), 'utf8');
+    fs.writeFileSync(requestFile, JSON.stringify({ nonce: 'held1', port: PORT, at: Date.now() - 90000, source: 'test' }), 'utf8');
+    fs.writeFileSync(statusFile, JSON.stringify({ nonce: 'held1', phase: 'requested', at: new Date().toISOString(), port: PORT }), 'utf8');
+    await sleep(2500);
+    check('a 90s-old request is NOT dropped while a live owner holds the lock',
+      fs.existsSync(requestFile) && starts() === beforeHeld,
+      'request=' + fs.existsSync(requestFile) + ' starts=' + beforeHeld + '->' + starts());
+    fs.unlinkSync(lockFile);
+    const heldDone = await waitFor(() => /\[restart\] done: healthy .*nonce=held1/.test(logText()), 20000);
+    check('after the lock is released the same request is consumed exactly once',
+      heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
+      && (readJson(statusFile) || {}).nonce === 'held1' && (readJson(statusFile) || {}).phase === 'healthy',
+      'starts=' + beforeHeld + '->' + starts() + ' status=' + JSON.stringify(readJson(statusFile)));
+
   } finally {
     reap();
     try {

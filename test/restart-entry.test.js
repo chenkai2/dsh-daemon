@@ -36,6 +36,7 @@ const portFile = path.join(daemonDir, '.daemon-port');
 const webPidFile = path.join(daemonDir, '.dsh-web.pid');
 const requestFile = path.join(daemonDir, '.daemon-restart.request');
 const statusFile = path.join(daemonDir, '.daemon-restart.status');
+const watchdogPidFile = path.join(daemonDir, '.dsh-watchdog.pid');
 const lockFile = path.join(daemonDir, '.daemon-restart.lock');
 const spawnLog = path.join(tmp, 'spawn.log');
 const PORT = 3187;
@@ -203,8 +204,14 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       /claimed = claimRestartRequest\(nonce\)[\s\S]{0,700}await restartBody\(/.test(src));
     check('the request claim is an atomic rename with a TTL file',
       /FS\.renameSync\(RESTART_REQUEST, target\)/.test(src) && /RESTART_CONSUME_TTL_MS/.test(src));
-    check('the request TTL is 90s (a 10-minute file could restart ten minutes later)',
-      /RESTART_REQUEST_TTL_MS = 90000/.test(src));
+    check('the request TTL is 150s and never shorter than the 120s lock TTL',
+      /RESTART_REQUEST_TTL_MS = 150000/.test(src) && /RESTART_LOCK_TTL_MS = 120000/.test(src));
+    check('the nonce is validated ([A-Za-z0-9_-]{1,64}) before it enters a path',
+      src.indexOf('validRestartNonce') !== -1 && src.indexOf('/^[A-Za-z0-9_-]{1,64}$/') !== -1);
+    check('status writes are atomic on both sides (tmp + rename)',
+      src.indexOf('writeRestartStatusAtomic') !== -1 && src.indexOf('writeRestartStatusFile') !== -1);
+    check('the poll window also reads settings.startupGraceMs from config.json',
+      src.indexOf('config.json') !== -1 && src.indexOf('settings.startupGraceMs') !== -1);
     check('startWeb clears a request written while monitoring was paused',
       /async function startWeb\(\)[\s\S]{0,1200}clearRestartRequest\(\)/.test(src));
     check('the request carries nonce/port/at and the tick validates the port and TTL',
@@ -365,10 +372,16 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       !timeoutRun.error && timeoutRun.done[0] === 'timeout',
       JSON.stringify({ done: timeoutRun.done.slice(0, 3), at: timeoutRun.at, error: timeoutRun.error }));
 
+    check('the outcome plan reports skipped (fresh generation) without reloading',
+      (function () {
+        const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('skipped') : null;
+        return !!plan && plan.reload === false && plan.detail.indexOf('15 秒') !== -1;
+      })());
     check('the outcome plan treats a superseded request as terminal, not success',
-      typeof t.restartOutcomePlan === 'function'
-      && t.restartOutcomePlan('superseded').reload === false
-      && t.restartOutcomePlan('superseded').detail.indexOf('接管') !== -1);
+      (function () {
+        const plan = typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan('superseded') : null;
+        return !!plan && plan.reload === false && plan.detail.indexOf('接管') !== -1;
+      })());
     async function runSupersededWatch() {
       let at = 0; const queue = []; const done = [];
       t.watchRestart({ nonce: 'old', started: 0, timeoutMs: 600000 }, {
@@ -392,6 +405,7 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     fs.writeFileSync(watchdogJs, '// fake generated watchdog (never executed by this test)\nconst RESTART_REQUEST = "x";\n', 'utf8');
     fs.writeFileSync(portFile, String(PORT), 'utf8');
     fs.writeFileSync(webPidFile, '4242', 'utf8');
+    fs.writeFileSync(watchdogPidFile, String(process.pid), 'utf8');
     const uiRes = await call(routes.get('/dsh-daemon/ui'), fakeReq('GET', { host: '127.0.0.1:' + PORT }));
     check('control page -> 200 HTML with CSP/frame protections',
       uiRes.statusCode === 200 && /text\/html/.test(String(uiRes.headers['content-type']))
@@ -482,6 +496,14 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('page: a stuck request times out and points at dsh-daemon logs, no reload',
       !timeoutPage.error && timeoutPage.reloads === 0 && timeoutPage.msg.indexOf('超时') !== -1 && timeoutPage.msg.indexOf('dsh-daemon logs') !== -1,
       timeoutPage.msg || timeoutPage.error);
+    const skippedPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-skipped', pollTimeoutMs: 600000 },
+      phases: ['skipped'], confirms: [true],
+    });
+    check('page: a skipped (fresh generation) phase says nothing was restarted and does not reload',
+      !skippedPage.error && skippedPage.reloads === 0 && skippedPage.msg.indexOf('15 秒') !== -1,
+      skippedPage.msg || skippedPage.error);
     const supersededPage = await runPage({
       activity: { agentsRunning: 0, jobsRunning: 0 },
       post: { ok: true, nonce: 'page-superseded', pollTimeoutMs: 600000 },
@@ -606,6 +628,17 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     await waitForRecord(body.nonce, 3000);
     fs.writeFileSync(watchdogJs, '// fake generated watchdog\nconst RESTART_REQUEST = "x";\n', 'utf8');
 
+    // ---- grace may live ONLY in config.json (after #15) ------------------
+    removeState(); clearMarker();
+    delete process.env.DSH_DAEMON_STARTUP_GRACE;
+    fs.writeFileSync(path.join(daemonDir, 'config.json'), JSON.stringify({ settings: { startupGraceMs: 600000 } }), 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a config.json-only 10m grace yields a poll window >= 12m',
+      res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000, String(body.pollTimeoutMs));
+    fs.unlinkSync(path.join(daemonDir, 'config.json'));
+    await waitForRecord(body.nonce, 3000);
+
     // ---- not installed / paused ------------------------------------------
     removeState(); clearMarker();
     fs.unlinkSync(watchdogJs);
@@ -619,10 +652,34 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       res.statusCode === 409 && JSON.parse(res.body).action === 'dsh_daemon_start');
     fs.unlinkSync(path.join(daemonDir, '.daemon-stopped'));
 
+    // ---- watchdog process liveness (installed != running) ----------------
+    removeState(); clearMarker();
+    fs.writeFileSync(watchdogPidFile, '999999', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a dead watchdog -> 409 + dsh_daemon_start (no 202, no 8-minute wait)',
+      res.statusCode === 409 && body.action === 'dsh_daemon_start' && /watchdog/.test(String(body.error))
+      && !fs.existsSync(requestFile), res.body);
+    fs.writeFileSync(watchdogPidFile, '', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    check('a missing watchdog pid is treated the same way', res.statusCode === 409 && !fs.existsSync(requestFile));
+    fs.writeFileSync(watchdogPidFile, String(process.pid), 'utf8');
+
     // ---- launcher ladder (item 3) ----------------------------------------
+    // Record one REAL native fast path first, then keep appending the ladder
+    // cases (do NOT clear the marker): the final assertion must cover both.
+    removeState(); clearMarker();
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    await waitForRecord(body.nonce, 3000);
+    const nativeRec = recordFor(body.nonce) || {};
+    check('native fast path is recorded before the ladder',
+      nativeRec.mode === 'native' && Array.isArray(nativeRec.argv) && nativeRec.argv.indexOf('--from-request') !== -1,
+      JSON.stringify(nativeRec));
+
     // Each case: a clean slate, forced shell, scripted tool availability.
     async function runLadder(env, expect) {
-      removeState(); clearMarker();
+      removeState();
       Object.assign(process.env, { DSH_DAEMON_TEST_FORCE_SHELL: '1', DSH_DAEMON_TEST_HAS_PYTHON: '1', DSH_DAEMON_TEST_HAS_PERL: '1', DSH_DAEMON_TEST_HAS_SETSID: '1' }, env);
 
       res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
@@ -643,8 +700,13 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       { launcher: 'nohup', fragment: 'nohup', warned: true });
     delete process.env.DSH_DAEMON_TEST_FORCE_SHELL;
 
-    check('no real process was ever spawned (the spawn log recorded intent only)',
-      markerLines().every((r) => r.mode === 'native' || r.mode === 'shell'));
+    const records = markerLines();
+    check('the spawn log proves BOTH paths: native fast path + every launcher level',
+      records.length >= 5
+      && records.some((r) => r.mode === 'native' && Array.isArray(r.argv) && r.argv.indexOf('--from-request') !== -1)
+      && ['python3', 'perl', 'setsid', 'nohup'].every((l) => records.some((r) => r.mode === 'shell' && r.launcher === l))
+      && records.every((r) => r.mode === 'native' || r.mode === 'shell'),
+      JSON.stringify(records.map((r) => r.mode + ':' + (r.launcher || 'native'))));
   } finally {
     try { execFileSync('/bin/bash', ['-c', 'rm -rf ' + JSON.stringify(tmp)]); } catch (e) { /* best-effort */ }
   }
