@@ -215,27 +215,39 @@ dsh-daemon logs — dsh web startup diagnostics
   `.daemon-restart.status`（`phase: requested`）。watchdog 每个 tick 检查请求文件，
   **先原子 rename 抢占/消费再执行重启**（consume-then-act），所以重启进程中途被杀也不会留下
   文件导致无限重启；重复 tick 不会二次重启。
-- tick 会校验 payload 的 `port`（防止多 profile/错误实例消费）与 TTL（90 秒），
+- tick 会校验 payload 的 `port`（防止多 profile/错误实例消费）与 TTL（150 秒），
   stop/uninstall 遗留的文件不会在 reinstall 后触发莫名重启。
 - 快路径仍优先：`detached` 原生 spawn（POSIX 即 `setsid`）；`require` 不可用时按 dsr 的阶梯
   python3（`start_new_session=True`）→ perl（`POSIX::setsid`）→ `setsid -f` → 最后才 nohup，
   并明确警告「可能被 `kill(-pgid)` 连坐，靠请求文件兜底」。
-- 重启锁带 owner PID：owner 被杀（正是连坐场景）时下个 tick 立即回收，而不是干等 120s TTL。
+- 重启锁带 owner PID：owner 被杀（正是连坐场景）时下个 tick 立即回收，而不是干等 120s TTL；
+  请求 TTL 150s ≥ 锁 TTL 120s，且只有锁真的可回收时才判过期，避免 pid 复用时丢掉一次按键。
 - watchdog 完成后写一条可判定日志：
   `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=request-file nonce=<nonce>`
   （失败是 `[restart] failed: unhealthy ...`）。`dsh-daemon logs` 里 grep `[restart] done:` 即可判定。
 - `GET /dsh-daemon/restart-status?nonce=...`（`auth: 'required'`）只返回非敏感字段
   （nonce/phase/at/port/gen/error/spawn 摘要），供客户端或脚本核对本次重启。`gen` 是
   `.dsh-web.started` 代次锚点，nonce 仍是主标识。
+- 状态写入用 tmp+rename（读不到半截 JSON）；nonce 只接受 `[A-Za-z0-9_-]{1,64}`，不合法直接丢弃并记日志。
 - nonce 只有一个来源：路由生成后同时写进 status(requested)、请求文件、`--nonce=` 快路径参数，
   后续 consumed/healthy/failed 全部沿用同一个值；不会出现一次点击重启两次。
 - 状态接口对 nonce 不匹配返回 `409 {phase:'mismatch'}`：客户端/页面按终态显示「已有更新的重启
   请求接管」，不会一路重试到超时。
+- **`skipped` 诚实上报**：`MIN_RESTART_GAP_MS`（15 秒）跳过本次 launch 时，status 写 `skipped`
+  而不是 `healthy`；客户端/页面显示「当前进程刚启动不足 15 秒，本次未重启（已是最新）」。
+- **watchdog 不活**：`restartTarget()` 校验 `.dsh-watchdog.pid` 对应的进程；不活直接 `409 +
+  dsh_daemon_start`（或 `dsh_daemon_reinstall`），不会发 202 让用户空等 8 分钟。
 - **旧 watchdog 降级**：升级后若生成物尚未重生成（不认识请求文件/状态），202 会带
   `fallback:false` 并在 message/日志里提示 `dsh_daemon_reinstall`；此时快路径仍会重启，但
   没有兜底与结果记录（客户端会明确显示「结果未知」而不是假装成功）。
 - **已知限制**：状态目录是 `$DSH_HOME/daemon`（不按 profile 分），多个 profile 共享同一
   `DSH_HOME` 时靠请求 payload 的 `port` 校验避免错消费；两个 profile 恰好同端口仍可能互相影响。
+- **已知限制（consume-then-act 的取舍）**：claim 之后、`restartBody()` 之前被杀时，请求已被
+  消费、web 仍健康、status 停在 `consumed`；客户端会在轮询超时后如实报错。这是刻意换来的
+  「最多丢一次按键，但绝不假报成功」。
+- **已知限制（安装形态残余）**：consumer 自身可能是 `nohup` 子进程（Linux `systemctl enable`
+  之后，或 macOS launchctl 的回退路径），`kill(-pgid)` 仍可能在中途把它一起带走，且此时没有
+  supervisor 兜住 ⇒ web 可能停着。这属于既有安装形态的风险，本 PR 不修。
 
 #### 路由与安全模型
 
@@ -268,7 +280,7 @@ daemon/
 ├── .daemon-port           # 被监督的端口
 ├── .daemon-stopped        # 暂停标记：watchdog 不再重启服务
 ├── .daemon-restart.lock   # 重启进行中标记 `<epoch-ms>:<pid>`（TTL 120 秒；owner 已死可立即回收）
-├── .daemon-restart.request   # Web/工具写入的重启请求 {nonce, port, at}（90 秒 TTL；下一 tick 原子消费）
+├── .daemon-restart.request   # Web/工具写入的重启请求 {nonce, port, at}（150 秒 TTL；下一 tick 原子消费）
 ├── .daemon-restart.status    # nonce 作用域的重启结果 {nonce, phase, at, port, gen, error?, spawn?}
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # 已被抢占的请求（消费后即删；异常残留 120 秒后清理）
 ├── .dsh-watchdog.pid      # watchdog PID
@@ -361,7 +373,7 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
   可操作原因。**没有**新增第二套重启机制。
 - 请求文件保底：watchdog 每个 tick 原子消费 `.daemon-restart.request` 并按自己的重启路径执行，
   因此快路径被 `kill(-pgid)` 连坐时按钮最多晚一个 tick 生效（不再有 126s 空窗）；consume-then-act
-  保证中途被杀也不会无限重启，payload 的 `port` + 90 秒 TTL 防止跨 profile/遗留文件误触发。
+  保证中途被杀也不会无限重启，payload 的 `port` + 150 秒 TTL 防止跨 profile/遗留文件误触发。
 - 回退阶梯照 `dsh-restart-bg.sh`：`detached` spawn → python3 `start_new_session` → perl
   `POSIX::setsid` → `setsid -f` → 最后 nohup 并告警；锁带 owner PID，owner 被杀时立即回收。
 - `GET /dsh-daemon/restart-status?nonce=...`：只返回 nonce/phase/at/port/error/spawn 摘要；

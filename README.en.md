@@ -263,30 +263,48 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.37 ships 
   tick and **atomically renames (claims) it BEFORE restarting** (consume-then-act), so a
   restart process killed mid-flight can never leave the file behind and loop; repeat ticks do
   not restart twice.
-- The tick validates the payload's `port` (no cross-profile consumption) and a 90-second TTL
+- The tick validates the payload's `port` (no cross-profile consumption) and a 150-second TTL
   (a file left by stop/uninstall must not restart anything after a reinstall).
 - The fast path stays: native `detached` spawn (that is `setsid` on POSIX). When `require` is
   unavailable the launcher follows dsr's ladder: python3 (`start_new_session=True`) → perl
   (`POSIX::setsid`) → `setsid -f` → nohup last, with an explicit warning that `kill(-pgid)` can
   still take it down and the request file is the backstop.
 - The restart lock stores the owner PID: when the owner is killed (the collateral-kill case),
-  the next tick reclaims it immediately instead of waiting out the 120 s TTL.
+  the next tick reclaims it immediately instead of waiting out the 120 s TTL. The request TTL is
+  150 s (>= the 120 s lock TTL) and a request is only dropped once the lock is reclaimable, so
+  pid reuse cannot silently lose one key press.
 - The watchdog writes one judgeable line:
   `[restart] done: healthy on 127.0.0.1:<port> (gen <pid>) trigger=request-file nonce=<nonce>`
   (`[restart] failed: unhealthy ...` on failure). Grep `[restart] done:` in `dsh-daemon logs`.
 - `GET /dsh-daemon/restart-status?nonce=...` (`auth: 'required'`) returns non-sensitive fields
   only (nonce/phase/at/port/gen/error/spawn summary) for the client or scripts. `gen` is the
   `.dsh-web.started` generation anchor; the nonce stays the primary identity.
+- Status writes are tmp+rename atomic (a reader never sees half a JSON document); nonces are
+  restricted to `[A-Za-z0-9_-]{1,64}` and invalid ones are dropped with a log line.
 - There is ONE nonce source: the route writes it into status(requested), the request file and the
   fast path's `--nonce=`, and consumed/healthy/failed reuse it, so one click cannot restart twice.
 - A nonce mismatch returns `409 {phase:'mismatch'}`; the client/page shows "another restart took
   over" as a terminal state instead of retrying until timeout.
+- **`skipped` is reported honestly**: when `MIN_RESTART_GAP_MS` (15 s) skips the launch,
+  status says `skipped`, not `healthy`; the client/page shows "the running process started
+  less than 15 seconds ago, so nothing was restarted (already current)".
+- **Dead watchdog**: `restartTarget()` verifies the process behind `.dsh-watchdog.pid`; if it is
+  not alive the route returns `409 + dsh_daemon_start` (or `dsh_daemon_reinstall`) instead of a
+  202 that would make the caller wait out the whole poll window.
 - **Old-watchdog degradation**: if the generated script predates the protocol, the 202 carries
   `fallback:false` and points at `dsh_daemon_reinstall`; the fast path still restarts, but there
   is no backstop and no outcome record (the client says "outcome unknown" instead of faking success).
 - **Known limitation**: the state directory is `$DSH_HOME/daemon` (not per profile). Profiles
   sharing one `DSH_HOME` rely on the request payload's `port`; two profiles on the same port can
   still interfere.
+- **Known limitation (the consume-then-act trade-off)**: killed after the claim but before
+  `restartBody()`, the request is already consumed, the web stays healthy and status remains
+  `consumed`; the client reports the timeout honestly. That is the deliberate "at most one lost
+  key press, never a fake success" trade.
+- **Known limitation (install-shape residue)**: the consumer itself may be a `nohup` child
+  (after Linux `systemctl enable`, or the macOS launchctl fallback), where `kill(-pgid)` can
+  still take it down mid-restart and no supervisor catches it — the web may stay stopped. This
+  is a pre-existing install-shape risk, not fixed by this PR.
 
 #### Routes and threat model
 
@@ -324,7 +342,7 @@ daemon/
 ├── .daemon-port           # supervised port
 ├── .daemon-stopped        # pause flag: watchdog will not restart the server
 ├── .daemon-restart.lock   # restart-in-progress marker `<epoch-ms>:<pid>` (TTL 120 s; dead owner reclaimed at once)
-├── .daemon-restart.request   # restart request from the Web UI/tool {nonce, port, at} (90 s TTL; atomically consumed by the next tick)
+├── .daemon-restart.request   # restart request from the Web UI/tool {nonce, port, at} (150 s TTL; atomically consumed by the next tick)
 ├── .daemon-restart.status    # nonce-scoped restart outcome {nonce, phase, at, port, gen, error?, spawn?}
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # claimed request (deleted after consumption; stale leftovers cleaned after 120 s)
 ├── .dsh-watchdog.pid      # watchdog PID
@@ -439,7 +457,7 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
 - Request-file backstop: every watchdog tick atomically consumes `.daemon-restart.request`
   and restarts through its own path, so a fast path collateral-killed by `kill(-pgid)` still
   takes effect within one tick (no more 126 s gap). Consume-then-act means a crash cannot
-  loop; the payload's `port` plus a 90-second TTL guard cross-profile/leftover files.
+  loop; the payload's `port` plus a 150-second TTL guard cross-profile/leftover files.
 - Launcher ladder per `dsh-restart-bg.sh`: `detached` spawn → python3 `start_new_session` →
   perl `POSIX::setsid` → `setsid -f` → nohup last with a warning. The lock stores the owner
   PID, so a killed owner is reclaimed immediately instead of after the 120 s TTL.
