@@ -167,8 +167,9 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('the response is sent before the trigger (~500ms)',
       /json\(202,/.test(src) && /RESTART_RESPONSE_DELAY_MS = 500/.test(src));
     check('status output points at the control page (both CLI and tool)',
-      (src.match(/Restart:  http:\/\/127\.0\.0\.1:/g) || []).length === 2,
-      String((src.match(/Restart:  http:\/\/127\.0\.0\.1:/g) || []).length));
+      (src.match(/Restart:  \/dsh-daemon\/ui on the GUI host:port/g) || []).length === 2
+      && (src.match(/\/dsh-daemon\/ui/g) || []).length >= 3,
+      'statusLines=' + String((src.match(/Restart:  \/dsh-daemon\/ui/g) || []).length));
     check('a restart tool exists and warns it restarts the CURRENT session',
       tools.some((t) => t.name === 'dsh_daemon_restart' && /CURRENT session/.test(t.description) && /disconnects and reconnects/.test(t.description)));
 
@@ -443,6 +444,9 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('control page -> 200 HTML', res.statusCode === 200 && /text\/html/.test(String(res.headers['content-type'])), String(res.statusCode));
     check('control page has the big restart button', res.body.indexOf('重启 dsh web') !== -1 && /id="go"/.test(res.body));
     check('control page POSTs to the authenticated restart route', res.body.indexOf('fetch("/dsh-daemon/restart"') !== -1);
+    check('control page derives its entry URL from location.host (no hardcoded 127.0.0.1)',
+      res.body.indexOf('location.origin + "/dsh-daemon/ui"') !== -1
+      && res.body.indexOf('http://127.0.0.1') === -1);
     check('control page polls /health and reloads after recovery',
       res.body.indexOf('fetch("/health"') !== -1 && res.body.indexOf('location.reload()') !== -1);
     check('control page does not trust a 200 before observing an interruption',
