@@ -19,6 +19,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
+const { pickPort } = require('./lib/port');
 
 const root = path.join(__dirname, '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-daemon-restart-req-'));
@@ -37,7 +38,8 @@ const webMarker = path.join(tmp, 'fake-web.events');
 const fakeDir = path.join(tmp, 'fake-dsh');
 const fakeBin = path.join(fakeDir, 'lib', 'bin.js');
 const binDir = path.join(tmp, 'bin');
-const PORT = 3191;
+let PORT = 0;
+const PORT_HINT = 3191;
 
 let failures = 0;
 function check(name, cond, extra) {
@@ -125,27 +127,57 @@ let resident = null;
 function pidAlive(pid) {
   try { process.kill(Number(pid), 0); return true; } catch (e) { return false; }
 }
-function listeningPids() {
-  try {
-    return execFileSync('/bin/bash', ['-c', "lsof -ti :" + PORT + " -sTCP:LISTEN 2>/dev/null"], { encoding: 'utf8' })
-      .split('\n').map((s) => s.trim()).filter(Boolean).map(Number);
-  } catch (e) { return []; }
+// Kill only pids this test recorded (spawn handles / its own pid files), and
+// verify the command line still belongs to THIS sandbox before signalling: a
+// stale pid file can point at an unrelated process (pid reuse). Never scan by
+// port — two concurrent worktrees would then kill each other's test servers.
+// Cross-process claim: pickPort() only de-duplicates inside one process, so two
+// concurrent copies could both be handed 3191 (bind -> close -> bind). The lock
+// file makes the preferred port exclusive across processes; a dead owner's
+// lock is reclaimed.
+let portLock = '';
+async function claimTestPort() {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const candidate = await pickPort(attempt === 0 ? PORT_HINT : 0);
+    const lock = '/tmp/dsh-daemon-restart-port-' + candidate + '.lock';
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      return { port: candidate, lock };
+    } catch (e) {
+      try {
+        const owner = Number(fs.readFileSync(lock, 'utf8').trim());
+        if (!(owner > 0) || !pidAlive(owner)) { fs.unlinkSync(lock); attempt -= 1; }
+      } catch (e2) { /* raced with the owner */ }
+    }
+  }
+  throw new Error('could not claim a test port');
 }
-function reap() {
-  try { if (resident) resident.kill('SIGTERM'); } catch (e) { /* gone */ }
-  try { if (fakeWeb) fakeWeb.kill('SIGTERM'); } catch (e) { /* gone */ }
+function killIfOurs(pid) {
+  if (!(pid > 0) || !pidAlive(pid)) return false;
+  try {
+    const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
+    if (cmd.indexOf(tmp) === -1) return false;
+  } catch (e) { return false; }
+  try { process.kill(pid, 'SIGKILL'); return true; } catch (e) { return false; }
+}
+function recordedPids() {
   const pids = [];
   for (const f of [watchdogPidFile, webPidFile]) {
     try { const n = Number(fs.readFileSync(f, 'utf8').trim()); if (n > 0) pids.push(n); } catch (e) { /* absent */ }
   }
-  pids.push(...listeningPids());
-  for (const pid of Array.from(new Set(pids))) {
-    try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ }
-  }
+  return pids;
+}
+function reap() {
+  try { if (resident) resident.kill('SIGTERM'); } catch (e) { /* gone */ }
+  try { if (fakeWeb) fakeWeb.kill('SIGTERM'); } catch (e) { /* gone */ }
+  for (const pid of recordedPids()) killIfOurs(pid);
 }
 
 (async () => {
   try {
+    const claimed = await claimTestPort();
+    PORT = claimed.port;
+    portLock = claimed.lock;
     Object.assign(process.env, {
       HOME: home, DSH_HOME: dshHome, DSH_DAEMON_NO_SYSTEM: '1',
       DSH_DAEMON_AUTOREGEN: '0', DSH_DAEMON_CLI_DIR: binDir,
@@ -170,20 +202,16 @@ function reap() {
     // Wait until every install-spawned process is actually gone: a late watchdog
     // would boot after we arm the request and clear it as "left over".
     reap();
-    // The installer starts the watchdog asynchronously; its pid file can appear
-    // AFTER install returns. Kill on every poll until no install process is left.
-    const settled = await waitFor(() => {
-      const pids = [];
-      for (const f of [watchdogPidFile, webPidFile]) {
-        try { const n = Number(fs.readFileSync(f, 'utf8').trim()); if (n > 0) pids.push(n); } catch (e) { /* absent */ }
-      }
-      pids.push(...listeningPids());
-      let anyAlive = false;
-      for (const pid of Array.from(new Set(pids))) {
-        if (pidAlive(pid)) { anyAlive = true; try { process.kill(pid, 'SIGKILL'); } catch (e) { /* gone */ } }
-      }
-      return !anyAlive && listeningPids().length === 0;
-    }, 15000);
+    // The installer starts the watchdog asynchronously, and that watchdog may
+    // launch a web AFTER its own pid appears. Wait for the watchdog pid first,
+    // then kill in rounds with a pause, so a late web pid is caught too. Only
+    // pids recorded in this sandbox's pid files are ever signalled.
+    await waitFor(() => fs.existsSync(watchdogPidFile), 10000);
+    for (let round = 0; round < 8; round++) {
+      for (const pid of recordedPids()) killIfOurs(pid);
+      await sleep(400);
+    }
+    const settled = !recordedPids().some((pid) => pidAlive(pid));
     check('install-spawned watchdog/web processes are gone before the test instances', settled);
     await sleep(300);
     check('install generated the watchdog script', fs.existsSync(watchdogJs));
@@ -220,7 +248,8 @@ function reap() {
     const consumed = await waitFor(() => logText().indexOf('nonce=req1') !== -1, 20000);
     check('request-file trigger is consumed by a tick', consumed && logText().indexOf('trigger: request-file') !== -1,
       logText().slice(-800));
-    const done1 = await waitFor(() => /\[restart\] done: healthy on 127\.0\.0\.1:3191 \(gen \d+\) trigger=request-file nonce=req1/.test(logText()), 20000);
+    const done1 = await waitFor(() => new RegExp('\\[restart\\] done: healthy on 127\\.0\\.0\\.1:' + PORT
+      + ' \\(gen \\d+\\) trigger=request-file nonce=req1').test(logText()), 20000);
     check('the judgeable result line names this restart', done1, logText().slice(-400));
     check('the request file is consumed BEFORE the tick finishes', !fs.existsSync(requestFile));
     const st1 = await waitFor(() => { const s = readJson(statusFile); return !!s && s.nonce === 'req1' && s.phase === 'healthy'; }, 15000);
@@ -242,7 +271,8 @@ function reap() {
     // The route/tool always writes the requested status before the request.
     fs.writeFileSync(statusFile, JSON.stringify({ nonce: 'req2', phase: 'requested', at: new Date().toISOString(), port: PORT, source: 'test' }), 'utf8');
     const done2 = await waitFor(() => logText().indexOf('nonce=req2') !== -1
-      && /\[restart\] done: healthy on 127\.0\.0\.1:3191 \(gen \d+\) trigger=request-file nonce=req2/.test(logText()), 25000);
+      && new RegExp('\\[restart\\] done: healthy on 127\\.0\\.0\\.1:' + PORT
+        + ' \\(gen \\d+\\) trigger=request-file nonce=req2').test(logText()), 25000);
     check('a dead-owner lock is reclaimed and the request restarts exactly once', done2, logText().slice(-600));
     check('the killed-spawn request is gone and its status is healthy', !fs.existsSync(requestFile)
       && (readJson(statusFile) || {}).nonce === 'req2' && (readJson(statusFile) || {}).phase === 'healthy',
@@ -322,6 +352,7 @@ function reap() {
 
   } finally {
     reap();
+    if (portLock) { try { fs.unlinkSync(portLock); } catch (e) { /* gone */ } }
     try {
       execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]);
     } catch (e) { /* best-effort */ }

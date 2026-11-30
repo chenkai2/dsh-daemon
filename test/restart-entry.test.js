@@ -210,8 +210,12 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       src.indexOf('validRestartNonce') !== -1 && src.indexOf('/^[A-Za-z0-9_-]{1,64}$/') !== -1);
     check('status writes are atomic on both sides (tmp + rename)',
       src.indexOf('writeRestartStatusAtomic') !== -1 && src.indexOf('writeRestartStatusFile') !== -1);
-    check('the poll window also reads settings.startupGraceMs from config.json',
-      src.indexOf('config.json') !== -1 && src.indexOf('settings.startupGraceMs') !== -1);
+    check('the poll window reuses readPersistedSettings (salvage), not a raw config parse',
+      src.indexOf('const persisted = await readPersistedSettings(p)') !== -1
+      && src.indexOf('settings.startupGraceMs') !== -1);
+    check('status uses the same effective grace as the restart route',
+      src.indexOf('const graceMs = await effectiveStartupGraceMs(p)') !== -1
+      && src.indexOf('await effectiveStartupGraceMs(target.p)') !== -1);
     check('startWeb clears a request written while monitoring was paused',
       /async function startWeb\(\)[\s\S]{0,1200}clearRestartRequest\(\)/.test(src));
     check('the request carries nonce/port/at and the tick validates the port and TTL',
@@ -651,6 +655,19 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('a config.json-only 10m grace yields a poll window >= 12m',
       res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000, String(body.pollTimeoutMs));
     fs.unlinkSync(path.join(daemonDir, 'config.json'));
+    await waitForRecord(body.nonce, 3000);
+
+    // ---- corrupt config.json: salvage the real grace from the old watchdog --
+    removeState(); clearMarker();
+    delete process.env.DSH_DAEMON_STARTUP_GRACE;
+    fs.writeFileSync(path.join(daemonDir, 'config.json'), '{ this is not json', 'utf8');
+    fs.writeFileSync(watchdogJs, '// old generated watchdog\nconst STARTUP_GRACE_MS = 600000;\nconst RESTART_REQUEST = "x";\n', 'utf8');
+    res = await call(routes.get('/dsh-daemon/restart'), fakeReq('POST', { host: '127.0.0.1:' + PORT }));
+    body = JSON.parse(res.body || '{}');
+    check('a corrupt config.json salvages the 10m grace from watchdog.js (>= 12m poll)',
+      res.statusCode === 202 && body.pollTimeoutMs >= 12 * 60 * 1000, String(body.pollTimeoutMs));
+    fs.unlinkSync(path.join(daemonDir, 'config.json'));
+    fs.writeFileSync(watchdogJs, '// fake generated watchdog\nconst RESTART_REQUEST = "x";\n', 'utf8');
     await waitForRecord(body.nonce, 3000);
 
     // ---- not installed / paused ------------------------------------------
