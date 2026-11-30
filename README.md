@@ -132,7 +132,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 | `dsh_daemon_logs` | dsh web 启动失败的明细入口：web 服务 stdout/stderr 日志尾部 + watchdog 日志尾部，附当前 `/health`、web PID 与本次启动时长。可选 `lines`（默认 50）与 `source`（`all`/`web`/`watchdog`）。终端等价命令 `dsh-daemon logs`。 |
 | `dsh_daemon_start` | 清除停止标记，确保 watchdog 运行，服务不健康时拉起。 |
 | `dsh_daemon_stop` | 写入停止标记（watchdog 不再重启），停止托管服务（若有）。绝不触碰当前会话。 |
-| `dsh_daemon_restart` | 重启 daemon 托管的 `dsh web`。**会重启当前会话所在的服务**：GUI 断开并重连、页面自动刷新，进行中的回合可能被中断。先返回，约 2s 后由 watchdog `--restart` 分离执行。 |
+| `dsh_daemon_restart` | 重启 daemon 托管的 `dsh web`。**会重启当前会话所在的服务**：GUI 断开并重连、页面自动刷新，进行中的回合可能被中断。先返回，约 10s 后由 watchdog `--restart` 分离执行（让回合有机会把警告说完）。 |
 | `dsh_daemon_update` | 检查新版本（默认 `apply: false`）或下载并应用（`apply: true`）。也是大版本变更的人工入口。 |
 
 ### 命令行（`dsh-daemon`）
@@ -206,7 +206,7 @@ dsh-daemon logs — dsh web startup diagnostics
    不做裸 DOM 注入），显示安装/端口/PID/监控状态，一个「重启 dsh web」按钮，恢复后自动刷新。
    可收藏。`dsh-daemon status` 与 `dsh_daemon_status` 都会打印：
    `   Restart:  /dsh-daemon/ui on the GUI host:port (port 3080); or Settings → General → Updates in the web GUI`
-3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 2s 后分离重启」，描述里明确写了
+3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后分离重启」，描述里明确写了要先告知用户
    会重启当前会话所在的服务。
 
 #### 路由与安全模型
@@ -335,7 +335,7 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
   **host 侧**风险来自清单解析：`dsh.client` 非法或缺少 `exports["./client"]` 时 client-modules
   的 `resolveMeta` 直接 throw，且 core 没有 try/catch —— 那条链路靠「清单正确 + 解析契约测试」
   保证，运行期 catch 对它无效。
-- `dsh_daemon_restart` 工具（先返回、约 2s 后分离重启；描述明确警告会断开当前会话）。
+- `dsh_daemon_restart` 工具（先返回、约 10s 后分离重启；描述明确要求先告知用户会断开当前会话）。
 - `exports` 保留 `./lib/*` 通配：本版之前包没有 `exports`，`require('@chenkai114/dsh-daemon/lib/…')`
   这类旧用法可用；直接收窄是破坏性变更，所以保留该子路径（`"."`、`"./client"`、`"./package.json"`、
   `"./cordis.patch.yml"` 各自仍在）。

@@ -164,7 +164,7 @@ nine model-callable tools:
 | `dsh_daemon_logs` | The detail entry point for a failed dsh web start: the tail of the web server's stdout/stderr log and of the watchdog log, plus the current `/health` code, web PID and launch age. Optional `lines` (default 50) and `source` (`all`/`web`/`watchdog`). Terminal equivalent: `dsh-daemon logs`. |
 | `dsh_daemon_start` | Clears the stopped flag, ensures the watchdog runs, launches the server if unhealthy. |
 | `dsh_daemon_stop` | Writes the stopped flag (watchdog will not restart), stops the daemon-managed server if one is running. Never touches the current session. |
-| `dsh_daemon_restart` | Restarts the daemon-managed `dsh web`. **This restarts the server hosting the current session**: the GUI disconnects and reconnects, the page reloads, and a turn in flight may be interrupted. Returns first; the watchdog `--restart` is spawned detached ~2 s later. |
+| `dsh_daemon_restart` | Restarts the daemon-managed `dsh web`. **This restarts the server hosting the current session**: the GUI disconnects and reconnects, the page reloads, and a turn in flight may be interrupted. Returns first; the watchdog `--restart` is spawned detached ~10 s later (so the turn can deliver its warning). |
 | `dsh_daemon_update` | Check for a newer version (`apply: false`, default) or download and apply it (`apply: true`). Also the manual entry point for major version changes. |
 
 ### Command line (`dsh-daemon`)
@@ -252,7 +252,7 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.37 ships 
    install/port/PID/monitoring status and a big restart button that reloads after recovery.
    Both `dsh-daemon status` and `dsh_daemon_status` print:
    `   Restart:  /dsh-daemon/ui on the GUI host:port (port 3080); or Settings → General → Updates in the web GUI`
-3. A **`dsh_daemon_restart` tool** — also "return first, restart detached ~2 s later", and its
+3. A **`dsh_daemon_restart` tool** — also "return first, restart detached ~10 s later", and its
    description says plainly that it restarts the server hosting the current session.
 
 #### Routes and threat model
@@ -409,7 +409,7 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
   `exports["./client"]`, makes client-modules' `resolveMeta` throw and core has no
   try/catch — that path is guarded by manifest correctness plus the exports-resolution
   contract test, not by a runtime catch.
-- A `dsh_daemon_restart` tool (returns first, restarts detached ~2 s later, and warns that it
+- A `dsh_daemon_restart` tool (returns first, restarts detached ~10 s later, and warns that it
   restarts the server hosting the current session).
 - `exports` keeps the `./lib/*` wildcard: before this release the package had no `exports`
   map, so `require('@chenkai114/dsh-daemon/lib/…')` worked; narrowing it would be a breaking

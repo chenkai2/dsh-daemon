@@ -175,6 +175,10 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
       'statusLines=' + String((src.match(/Restart:  \/dsh-daemon\/ui/g) || []).length));
     check('a restart tool exists and warns it restarts the CURRENT session',
       tools.some((t) => t.name === 'dsh_daemon_restart' && /CURRENT session/.test(t.description) && /disconnects and reconnects/.test(t.description)));
+    check('the restart tool tells the model to warn first and waits ~10s for that notice',
+      tools.some((t) => t.name === 'dsh_daemon_restart'
+        && /TELL THE USER/i.test(t.description) && /after ~10s/.test(t.description))
+      && /RESTART_TOOL_DELAY_MS = 10000/.test(src));
 
     // ---- package manifest: the client row DSH needs ----------------------
     const pkg = require(path.join(root, 'package.json'));
