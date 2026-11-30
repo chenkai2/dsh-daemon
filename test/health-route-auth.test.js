@@ -55,10 +55,19 @@ check('every ws.register(...) site was parsed as a route',
   'parsed=' + routes.length + ' sites=' + registerSites
   + ' routes=' + JSON.stringify(routes.map((r) => r.path)));
 
+// Routes invoked WITHOUT a cookie (watchdog probes, the CLI's curl) must stay
+// anonymous; everything else is a browser route and must be 'required'. The
+// explicit whitelist below means a NEW route cannot silently inherit either
+// answer: adding a cookie-less probe requires editing this set (a visible
+// decision), while a browser route defaults to the safe 'required'.
+const COOKIELESS = new Set(['/health', '/dsh-daemon/activity', '/dsh-daemon/command']);
 for (const route of routes) {
-  check('route ' + route.path + ' declares auth explicitly',
-    /auth:\s*'(?:anonymous|required)'/.test(route.body),
-    'omitting auth means WebAuthPolicy "required" => 401 to the cookie-less watchdog probe');
+  const expected = COOKIELESS.has(route.path) ? 'anonymous' : 'required';
+  check('route ' + route.path + ' declares auth: ' + expected,
+    new RegExp("auth:\\s*'" + expected + "'").test(route.body),
+    COOKIELESS.has(route.path)
+      ? 'cookie-less route must stay anonymous or its probe/CLI call gets 401'
+      : 'browser route must be required; add a new cookie-less route to COOKIELESS explicitly');
 }
 
 // ---- health route: exact 200 JSON, anonymously readable -------------------
