@@ -355,13 +355,30 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
         interrupted.done.length === 1 && interrupted.done[0] === 'restored' && interrupted.updates.length === 1,
         JSON.stringify(interrupted));
       const uninterrupted = await runWatch(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok']);
-      check('watcher: an all-200 sequence reports "unobserved", not success',
+      check('watcher: an all-200 sequence resolves as "unobserved" (a fast restart)',
         uninterrupted.done.length === 1 && uninterrupted.done[0] === 'unobserved',
         JSON.stringify(uninterrupted));
     } else {
       check('watcher: 200 -> refused -> 200 reports restored only after the outage', false, 'watchRestart missing');
-      check('watcher: an all-200 sequence reports "unobserved", not success', false, 'watchRestart missing');
+      check('watcher: an all-200 sequence resolves as "unobserved" (a fast restart)', false, 'watchRestart missing');
     }
+    // A fast stop+relaunch can fit between two probes: the restart succeeded,
+    // so the UI must reload with neutral copy — never say "it probably didn't
+    // restart" while the service is healthy.
+    const outcomePlan = clientExports.__test && clientExports.__test.restartOutcomePlan;
+    check('an unobserved restart is treated as success and reloads with neutral copy',
+      typeof outcomePlan === 'function'
+      && outcomePlan('unobserved').reload === true
+      && outcomePlan('unobserved').detail.indexOf('可能恢复得很快') !== -1
+      && outcomePlan('unobserved').detail.indexOf('没有真正重启') === -1,
+      typeof outcomePlan === 'function' ? JSON.stringify(outcomePlan('unobserved')) : 'missing');
+    check('only a real timeout is a failure and points at dsh-daemon logs',
+      typeof outcomePlan === 'function'
+      && outcomePlan('timeout').reload === false
+      && outcomePlan('timeout').detail.indexOf('dsh-daemon logs') !== -1);
+    check('a restored restart reloads with the normal message',
+      typeof outcomePlan === 'function' && outcomePlan('restored').reload === true
+      && outcomePlan('restored').detail.indexOf('已恢复') !== -1);
     check('client factory swallows failures instead of breaking its fiber', /catch \(err\)/.test(clientSrc));
 
     // ---- route handler: same origin accepted, response 202, restart queued --
@@ -455,8 +472,10 @@ function clearMarker() { try { fs.unlinkSync(spawnLog); } catch (e) { /* absent 
     check('control page does not trust a 200 before observing an interruption',
       res.body.indexOf('MIN_OBSERVE_MS') !== -1 && res.body.indexOf('outcome(sawDown, res.ok') !== -1
       && res.body.indexOf('sawDown = true') !== -1);
-    check('control page reports an unobserved restart instead of claiming success',
-      res.body.indexOf('未观察到服务中断') !== -1);
+    check('control page treats an unobserved (fast) restart as success with neutral copy',
+      res.body.indexOf('未观察到明显中断（可能恢复得很快）') !== -1
+      && res.body.indexOf('没有真正重启') === -1
+      && /kind === "unobserved"\) return \{ reload: true/.test(res.body));
     check('control page timeout covers the 5-minute startup grace and points at dsh-daemon logs',
       res.body.indexOf('POLL_TIMEOUT_MS = 8 * 60 * 1000') !== -1
       && res.body.indexOf('dsh-daemon logs（dsh_daemon_logs）') !== -1);
