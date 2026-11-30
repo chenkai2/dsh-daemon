@@ -131,27 +131,6 @@ function pidAlive(pid) {
 // verify the command line still belongs to THIS sandbox before signalling: a
 // stale pid file can point at an unrelated process (pid reuse). Never scan by
 // port — two concurrent worktrees would then kill each other's test servers.
-// Cross-process claim: pickPort() only de-duplicates inside one process, so two
-// concurrent copies could both be handed 3191 (bind -> close -> bind). The lock
-// file makes the preferred port exclusive across processes; a dead owner's
-// lock is reclaimed.
-let portLock = '';
-async function claimTestPort() {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const candidate = await pickPort(attempt === 0 ? PORT_HINT : 0);
-    const lock = '/tmp/dsh-daemon-restart-port-' + candidate + '.lock';
-    try {
-      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
-      return { port: candidate, lock };
-    } catch (e) {
-      try {
-        const owner = Number(fs.readFileSync(lock, 'utf8').trim());
-        if (!(owner > 0) || !pidAlive(owner)) { fs.unlinkSync(lock); attempt -= 1; }
-      } catch (e2) { /* raced with the owner */ }
-    }
-  }
-  throw new Error('could not claim a test port');
-}
 function killIfOurs(pid) {
   if (!(pid > 0) || !pidAlive(pid)) return false;
   try {
@@ -175,9 +154,7 @@ function reap() {
 
 (async () => {
   try {
-    const claimed = await claimTestPort();
-    PORT = claimed.port;
-    portLock = claimed.lock;
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home, DSH_HOME: dshHome, DSH_DAEMON_NO_SYSTEM: '1',
       DSH_DAEMON_AUTOREGEN: '0', DSH_DAEMON_CLI_DIR: binDir,
@@ -352,7 +329,6 @@ function reap() {
 
   } finally {
     reap();
-    if (portLock) { try { fs.unlinkSync(portLock); } catch (e) { /* gone */ } }
     try {
       execFileSync('/bin/bash', ['-c', 'chmod -R u+w ' + JSON.stringify(tmp) + ' 2>/dev/null; rm -rf ' + JSON.stringify(tmp)]);
     } catch (e) { /* best-effort */ }
