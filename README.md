@@ -267,7 +267,10 @@ daemon/
 ├── .daemon-installed      # 安装时间戳标记
 ├── .daemon-port           # 被监督的端口
 ├── .daemon-stopped        # 暂停标记：watchdog 不再重启服务
-├── .daemon-restart.lock   # 重启进行中标记（TTL 120 秒）
+├── .daemon-restart.lock   # 重启进行中标记 `<epoch-ms>:<pid>`（TTL 120 秒；owner 已死可立即回收）
+├── .daemon-restart.request   # Web/工具写入的重启请求 {nonce, port, at}（90 秒 TTL；下一 tick 原子消费）
+├── .daemon-restart.status    # nonce 作用域的重启结果 {nonce, phase, at, port, gen, error?, spawn?}
+├── .daemon-restart.request.consuming.<nonce>.<ts>  # 已被抢占的请求（消费后即删；异常残留 120 秒后清理）
 ├── .dsh-watchdog.pid      # watchdog PID
 ├── .dsh-web.pid           # 托管 web 服务 PID
 ├── .daemon-update.lock    # 更新进行中锁（并发保护）

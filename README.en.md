@@ -323,7 +323,10 @@ daemon/
 ├── .daemon-installed      # install timestamp marker
 ├── .daemon-port           # supervised port
 ├── .daemon-stopped        # pause flag: watchdog will not restart the server
-├── .daemon-restart.lock   # restart-in-progress marker (TTL 120 s)
+├── .daemon-restart.lock   # restart-in-progress marker `<epoch-ms>:<pid>` (TTL 120 s; dead owner reclaimed at once)
+├── .daemon-restart.request   # restart request from the Web UI/tool {nonce, port, at} (90 s TTL; atomically consumed by the next tick)
+├── .daemon-restart.status    # nonce-scoped restart outcome {nonce, phase, at, port, gen, error?, spawn?}
+├── .daemon-restart.request.consuming.<nonce>.<ts>  # claimed request (deleted after consumption; stale leftovers cleaned after 120 s)
 ├── .dsh-watchdog.pid      # watchdog PID
 ├── .dsh-web.pid           # daemon-managed web server PID
 ├── .daemon-update.lock    # update-in-progress lock (concurrency guard)
