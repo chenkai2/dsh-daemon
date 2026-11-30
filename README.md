@@ -2,7 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
-| 0.1.37 | **0.1.x 与 0.2.x** | 加 issue #11 的 **Web 重启入口**：① 设置 → 通用 → 更新 分组里一行「重启 DSH web」（手写 `lib/client.js` 闭包工厂，**不引入构建链**）；② 与 GUI 同 host:port 的可收藏控制页 `/dsh-daemon/ui`；③ `POST /dsh-daemon/restart`（`auth: 'required'` + 严格同源校验），先回 `202`、约 500ms 后由 watchdog `--restart` 分离执行；④ `dsh_daemon_restart` 工具。`status` 与 `dsh_daemon_status` 都会打印控制页路径。**这一版是最后一次需要手动重启**；之后 client bundle 的更新由 client-hmr 轮询自动生效 |
+| 0.1.37 | **0.1.x 与 0.2.x** | 加 issue #11 的 **Web 重启入口**：① 设置 → 通用 → 更新 分组里一行「重启 DSH web」（手写 `lib/client.js` 闭包工厂，**不引入构建链**）；② 与 GUI 同 host:port 的可收藏控制页 `/dsh-daemon/ui`；③ `POST /dsh-daemon/restart`（`auth: 'required'` + 严格同源校验），先回 `202`、约 500ms 后由 watchdog `--restart` 分离执行；④ `dsh_daemon_restart` 工具。`status` 与 `dsh_daemon_status` 都会打印控制页路径。**这是最后一次需要打开终端重启**：host 半边升级后仍需重启一次才生效，但入口就在 Web 上；client bundle 之后由 client-hmr 自动生效 |
 | 0.1.35 | **0.1.x 与 0.2.x** | `status` / `dsh_daemon_status` 的健康行加 **uptime**：`Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`。取的是本代 `WEB_STARTED`（每次 launch 与收养都会重置，所以它的年龄就是进程年龄），文件缺失（早期安装）时不显示，不编数字。两处共用同一个 `formatUptime()` 并按 `d`/`h`/`m`/`s` 取两级 |
 | 0.1.34 | **0.1.x 与 0.2.x** | 修 issue #9「插件升级自动生成新配置时没有复用安装时的端口，导致无限重启」：包升级后插件启动会按 `GEN_VERSION` 重生成 `watchdog.js`，那条路径把 `DEFAULT_PORT`（3080）当占位符传给了 `discover()`，而 `discover()` 里**显式 portArg 的优先级最高**（高过 `ctx.webServer.port`、`DSH_WEB_PORT`、默认值）⇒ 生成物被写成 `const PORT = 3080`、`.daemon-port` 也被覆写成 3080。装在非默认端口的用户于是被 watchdog 盯着一个没人在服务的端口 ⇒ 永远「不健康」⇒ 无限重启。现在重生成先读安装时写下的 `.daemon-port` 并原样复用；文件缺失/不可读（早期版本装的）才交给 `discover()` 从运行中的 web 推断，而不是猜 3080。**已中招的安装需显式 `dsh_daemon_reinstall port=<真实端口>`** |
 | 0.1.33 | **0.1.x 与 0.2.x** | 修「home 解析只信 shell ⇒ 在 dsh 的受管 shell 环境下丢掉 `DSH_HOME`，watchdog 被写进 `$HOME/.dsh`」：`discover()` 与 `homeAndDshHome()` 都用 `echo ${DSH_HOME:-$HOME/.dsh}` 反查 home，而那条 shell 由 dsh 的 shell 工具托管、不保证继承插件进程的 env —— `docker build` 里实测：镜像 `ENV DSH_HOME=/data1/.dsh`（同进程 `DSH_DAEMON_NO_SYSTEM=1` 生效），却把 watchdog 写成 `/root/.dsh/daemon/watchdog.js`，构建期断言随之失败。现在 home 与 dshHome **优先取 `process.env`**（`HOME`/`USERPROFILE`、`DSH_HOME`），shell 只作兜底；`discover()` 不再另抄一份反查，统一走 `homeAndDshHome()`。新增 `test/home-env-preference.test.js`：让 mock shell 故意丢掉 `DSH_HOME`/`HOME`，断言 watchdog 仍落在进程 env 的 `$DSH_HOME` 下 |
@@ -193,11 +193,14 @@ dsh-daemon logs — dsh web startup diagnostics
    它由手写的 `lib/client.js` 提供（闭包工厂 + `window.__ModuleLoader__.load`，只
    `require('react')`，**没有新增构建链**）。按钮先确认，再 `POST` 下面的路由，然后轮询
    `/health`：**只有先观察到一次探测失败**（旧进程真的停了）才把 200 当恢复并自动刷新；
-   若一直 200 则提示「未观察到中断，可能未重启」而不是假装成功。轮询上限 8 分钟（覆盖
+   若停机窗口恰好夹在两次探测之间（一直 200），按成功 reload，只给中性提示「未观察到明显中断
+   （可能恢复得很快）」——绝不把成功报成失败。轮询上限 8 分钟（覆盖
    watchdog 的 5 分钟启动宽限），cookie 按 **host** 作用域而不是端口、签名 key 持久，
    所以重启后登录态保持。
-   > **这一版是最后一次需要手动重启。** 新 client row 需要一次 entry 重建才会出现；
-   > 之后 client bundle 的更新由 client-hmr 的 stat 轮询自动生效，不再需要重启。
+   > **这是最后一次需要打开终端重启。** host 半边（几乎每个版本都会改 `lib/index.js`）升级后
+   > 仍需重启一次才生效，但入口就在 Web 上；新 client row 也需要一次 entry 重建才会出现。
+   > 之后 client bundle 的更新由 client-hmr 的 stat 轮询自动生效、旧行由 `ctx.effect` 释放，
+   > 不需要再重启。
    > 在没有 `dsh.client` 支持的旧 dsh 上，控制页仍是可用的兜底入口。
 2. **控制页**（与 GUI 同 host:port 的 `/dsh-daemon/ui`）：自包含 HTML（内联 CSS、无外部资源、
    不做裸 DOM 注入），显示安装/端口/PID/监控状态，一个「重启 dsh web」按钮，恢复后自动刷新。
@@ -326,8 +329,9 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
 - `GET /dsh-daemon/ui`：自包含控制页（内联 CSS、HTML 转义、CSP），按钮 + 状态行，
   `/health` 恢复后自动刷新。
 - `lib/client.js` + `package.json` 的 `dsh.client` / `exports`：设置 → 通用 → 更新 里的
-  「重启 DSH web」一行。手写闭包工厂，只 `require('react')`，无构建链；工厂体与 `apply`
-  都包了 `try/catch`，**浏览器侧**失败只会退化成「这一行不注册」（不可能影响 host 或 `/health`）。
+  「重启 DSH web」一行。手写闭包工厂，只 `require('react')`，无构建链；顶层先检查
+  `window.__ModuleLoader__.load`（facade 缺失时静默 no-op），工厂体与 `apply` 再包
+  `try/catch`，**浏览器侧**失败只会退化成「这一行不注册」（不可能影响 host 或 `/health`）。
   **host 侧**风险来自清单解析：`dsh.client` 非法或缺少 `exports["./client"]` 时 client-modules
   的 `resolveMeta` 直接 throw，且 core 没有 try/catch —— 那条链路靠「清单正确 + 解析契约测试」
   保证，运行期 catch 对它无效。
@@ -344,9 +348,10 @@ node test/restart-entry.test.js                 # #11：重启路由（202/403/4
 `ERR_PACKAGE_PATH_NOT_EXPORTED`，进而拖垮 host fiber）。
 
 **已知边界**：新 client row 需要一次 entry 重建才会出现 —— 所以 0.1.37 安装后仍需重启**一次**
-（`dsh-daemon restart` 或控制页）；**这是最后一次**，之后 client bundle 的更新由 client-hmr
-自动生效。在 dsh < `dsh-v0.2.2-rc.3`（没有 `WebAuthPolicy`）的构建上，路由与控制页仍可用，
-只是 `auth` 声明被忽略。
+（点控制页/GUI 按钮，或 `dsh-daemon restart`）；**这是最后一次需要打开终端**。host 半边
+（`lib/index.js`）之后的版本升级仍需要重启一次才生效，但入口就在 Web 上；client bundle 的更新
+由 client-hmr 自动生效。在 dsh < `dsh-v0.2.2-rc.3`（没有 `WebAuthPolicy`）的构建上，路由与
+控制页仍可用，只是 `auth` 声明被忽略。
 
 ### v0.1.35 — 健康行显示 uptime
 
