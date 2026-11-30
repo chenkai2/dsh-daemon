@@ -243,6 +243,7 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 > **设置持久化与 pnpm（v0.1.36）**：安装/重装时解析后的设置写入 `~/.dsh/daemon/config.json`，之后按
 > 「显式请求覆盖（key 存在，含空串）> 进程 env > `config.json` > 默认值」合并；要重置一条已持久化的设置，
 > 显式传空值即可（如 `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`），不传则继续继承；
+> `config.json` 可能含 registry 凭据，POSIX 上始终以 `0600` 落盘（原子替换也保留该权限）。
 > `DSH_DAEMON_NO_SYSTEM`、`ALLOW_EPHEMERAL_HOME`、
 > `CLI_DIR`、`AUTOREGEN`、`TEST_HOOK`、`AUTH_WAIT` 属于操作开关，**不会**写入该文件。pnpm 在安装时解析成
 > 绝对路径（`corepack pnpm` 作为最后回退）并写进 plist/unit 的 `PATH`；完全找不到时只记一次
@@ -312,11 +313,13 @@ node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drif
    而 macOS 的 `lsof` 只在 `/usr/sbin`，缺了会让 stop/restart/adoption 静默失效。完全没有包管理器时写一次 `no-package-manager` 检查记录与
    `.daemon-no-pm` 标记，之后静默，而不是每 6 小时伪造一次「版本不匹配」。
 4. **设置持久化**：解析后的设置写入 `<dshHome>/daemon/config.json`（`version: 1` + `updatedAt` + `settings`，
-   布尔与毫秒数，不存原始字符串；temp + rename 原子替换）。合并优先级为「显式请求覆盖 > 进程 env > `config.json` > 默认值」：
+   布尔与毫秒数，不存原始字符串；tmp 名带 pid + 随机后缀，POSIX 上先 `chmod 600` 再 rename 原子替换，
+   避免 registry 凭据被其他用户读到，也避免并发写踩同一个 tmp）。合并优先级为「显式请求覆盖 > 进程 env > `config.json` > 默认值」：
    请求 body 里**存在这个 key**（哪怕空串）就是显式值，空串表示清空/回默认；只有 key 不存在才继续回落。
    因此 `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall` 能清掉已持久化的可信 Host。升级后第一次
-   重生成若没有 `config.json`，先从旧 `watchdog.js` 的常量（`UPDATE_MODE` / `UPDATE_INTERVAL_MS` / …）抢救，
-   并记一行 `settings salvaged from existing watchdog (config.json missing)`，再落盘。值发生变化时逐条记
+   重生成若 `config.json` **缺失或损坏**，先从旧 `watchdog.js` 的常量（`UPDATE_MODE` / `UPDATE_INTERVAL_MS` / …）抢救，
+   并记一行 `settings salvaged from existing watchdog (config.json missing|corrupt)`，再落盘（损坏不再静默打回默认）。
+   值发生变化时逐条记
    `[plugin] setting updateMode: download -> restart`（URL 里的 userinfo 会脱敏成 `//***@`）。`config.json`
    损坏只记一行并退回默认值，绝不从 boot hook 抛出。
 5. **stop 标记**：`doInstall()` 不再 `rm .daemon-stopped`；`doUninstall(purge)` 默认 `purge=true`（忘了传参
@@ -344,7 +347,9 @@ start 清除 → uninstall 清除 → 无参 uninstall 默认 purge）、`regist
 - **S6**：`config.json` 改为 temp + rename 原子替换。
 - **S7**：设置变更日志对 URL userinfo 脱敏。
 - 另修：`ExecStart` 解析支持引号/反斜杠转义的空格（不再每次 boot 误判 drift）；systemd `Environment=` /
-  `ExecStart=` 对含空格路径加引号；暂停安装不再宣称会自动启动；`findOnPath` 检查可执行位（`X_OK`）。
+  `ExecStart=` 对含空格路径加引号并把 `%` 转义成 `%%`（systemd specifier）；暂停安装不再宣称会自动启动；
+  `findOnPath` 检查可执行位（`X_OK`）；`stableNodePath` 在 Windows 形态路径上不生效（不丢 `.exe`）；
+  `PATH` 恢复后清除 advisory 标记，之后再缺 PATH 会重新提示。
 
 > **升级动作**：旧安装的 plist/unit 里仍是旧的 node 路径且没有 `PATH`，同时 `config.json` 只在安装/重装
 > （或升级后首次启动时从旧脚本抢救）才写入。要完整拿到「稳定 node 路径 + plist PATH + 新 pnpm 逻辑」，

@@ -309,6 +309,8 @@ into the generated watchdog script:
 > are operational switches and are **never** persisted. To reset a persisted
 > setting, pass it explicitly empty (e.g. `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`); omitting it keeps
 > inheriting.
+> `config.json` may contain registry credentials; on POSIX it is always written `0600` (the atomic replace keeps
+> that mode).
 > pnpm is resolved to an
 > absolute path at install time (`corepack pnpm` as the last fallback) and the
 > service PATH is written into the plist/unit; when nothing exists, one
@@ -383,11 +385,15 @@ reinstall after `dsh_daemon_stop` silently resumed monitoring.
    it records `no-package-manager` once (`.daemon-no-pm`) and stays quiet instead of faking a version mismatch
    every 6 h.
 4. **Persisted settings** — the resolved values go to `<dshHome>/daemon/config.json` (`version: 1` + `updatedAt` +
-   `settings`, booleans/ms, never raw strings; written atomically via temp + rename). Precedence is "explicit
+   `settings`, booleans/ms, never raw strings; written atomically via temp + rename, with a pid+random tmp name and
+   POSIX `chmod 600` before the rename so a registry credential cannot be read by other users or two writers
+   collide on one staging file). Precedence is "explicit
    request override > process env > `config.json` > default": a KEY present in the request body (even empty)
    is an explicit value, and an empty one clears/reverts it — so `DSH_DAEMON_TRUSTED_HOST= dsh-daemon reinstall`
-   actually clears a persisted trusted host. When the file is absent the first regenerate salvages the old
-   constants from `watchdog.js` and logs `settings salvaged from existing watchdog (config.json missing)`. A
+   actually clears a persisted trusted host. When the file is absent **or corrupt** the first regenerate salvages
+   the old constants from `watchdog.js` and logs
+   `settings salvaged from existing watchdog (config.json missing|corrupt)` (a corrupt record no longer silently
+   falls back to defaults). A
    changed value logs `[plugin] setting updateMode: download -> restart` with URL userinfo redacted (`//***@`).
    A corrupt file degrades to defaults with one log line and never throws out of the boot hook.
 5. **Stop marker** — `doInstall()` no longer removes `.daemon-stopped`; `doUninstall(purge)` deletes it (and
@@ -417,8 +423,10 @@ and backslash-escaped node paths with spaces, one PATH advisory).
 - **S6**: `config.json` is replaced atomically (temp + rename).
 - **S7**: setting-change logs redact URL userinfo.
 - Also: `ExecStart` parsing handles quoted/backslash-escaped spaces (no more per-boot rewrite), systemd
-  `Environment=`/`ExecStart=` quote paths with spaces, a paused install no longer claims it will auto-start,
-  and `findOnPath` checks the executable bit (`X_OK`).
+  `Environment=`/`ExecStart=` quote paths with spaces and escape `%` as `%%` (systemd specifier), a paused install
+  no longer claims it will auto-start, `findOnPath` checks the executable bit (`X_OK`), `stableNodePath` is a no-op
+  for Windows-shaped paths (never drops `.exe`), and restoring PATH clears the advisory marker so a later removal
+  warns again.
 
 > **Upgrade action**: an existing install still has the old node path and no `PATH` in its plist/unit, and
 > `config.json` is only written by install/reinstall (or by the first boot after the upgrade, salvaged from the old
