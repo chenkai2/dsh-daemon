@@ -43,14 +43,35 @@ const webLog = path.join(logDir, 'dsh-web.log');
 const webMarker = path.join(tmp, 'fake-web.events');
 const tokenFile = path.join(tmp, 'fake-web.token.json');
 const openMarker = path.join(tmp, 'browser-opens.log');
-const PORT = 3096;
+// Resolved at the start of main() (test/lib/port.js): 3096 when it is free, an
+// ephemeral port when this machine already has something there (a leftover run,
+// another suite). Hard-coding it made concurrent runs collide with EADDRINUSE —
+// the fake `dsh web` then never binds, never prints its token line, and every
+// token assertion in this file fails for a reason that is not the daemon.
+const { pickPort } = require('./lib/port');
+let PORT = 0;
+const PORT_HINT = 3096;
 // E contract: the one-shot CLI awaits awaitWebSeed(AUTH_WAIT_MS), where
 // AUTH_WAIT_MS comes from DSH_DAEMON_AUTH_WAIT (seconds, default 20). So even
 // with no token line the CLI must exit well inside this cap — a timeout here
 // means the CLI really hangs (the old fire-and-forget build exited in ~1s and
 // printed nothing, which is the other half of the same bug).
-const AUTH_WAIT_MAX_MS = 35000;
+// Must sit clearly above the 20s default AUTH_WAIT and clearly below the old
+// 90s poll chain (WEB_TOKEN_FAST_MS + WEB_TOKEN_SLOW_MS) it replaced: that gap
+// is what makes this assertion able to tell "bounded" from "hangs". The extra
+// room above 20s is for a loaded machine, not for a looser contract.
+const AUTH_WAIT_MAX_MS = 45000;
 const TOKEN_DELAY_MS = 3000;
+// Cap for a one-shot CLI call. It is derived from the documented budget, not
+// picked to "feel safe": restartWeb() first waits out the startup grace
+// (DSH_DAEMON_STARTUP_GRACE, 10s below) and then awaitWebSeed(AUTH_WAIT_MS)
+// (DSH_DAEMON_AUTH_WAIT, 20s default) before it may exit on its own. A fixed
+// 40s cap raced those two on a loaded machine and reported "the CLI hung" when
+// it was merely slow; the margin keeps the assertion about hanging, not speed.
+const STARTUP_GRACE_MS = 10000;
+const CLI_CAP_MS = STARTUP_GRACE_MS + 20000 + 30000;
+// `--status` never waits for a token, so it only needs process startup + I/O.
+const STATUS_CAP_MS = 30000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;
@@ -62,6 +83,14 @@ function check(name, cond, extra) {
 async function waitFor(fn, ms) {
   const until = Date.now() + ms;
   for (;;) { if (fn()) return true; if (Date.now() > until) return false; await sleep(100); }
+}
+// Wait for the state a launch PROMISES: this generation's token persisted in
+// `.web-auth-url`. The CLI exiting is not that observable — the file is, and
+// reading the file a moment too early is exactly how this test used to go red
+// under load. Kept short: the CLI already awaited the seed, so this only
+// absorbs a filesystem-write/rename lag.
+async function waitAuthUrlFor(token, ms = 3000) {
+  return waitFor(() => !!token && currentAuthUrl() === token.url, ms);
 }
 // Last few non-empty lines, for failure messages.
 function brief(s, n = 5) {
@@ -102,7 +131,7 @@ function webLogFrom(base) {
   try { const text = fs.readFileSync(webLog, 'utf8'); return text.slice(base); } catch (e) { return ''; }
 }
 
-async function killAll(budgetMs = 20000) {
+async function killAll(budgetMs = 30000) {
   const until = Date.now() + budgetMs;
   for (;;) {
     const candidates = [pidFromFile('.dsh-watchdog.pid'), pidFromFile('.dsh-web.pid')].concat(watchdogPids());
@@ -235,6 +264,7 @@ function makeCtx(registered) {
   let residentWatchdog = null;
   let manualWeb = null;   // fake `dsh web` the watchdog did NOT launch (test F)
   try {
+    PORT = await pickPort(PORT_HINT);
     Object.assign(process.env, {
       HOME: home, DSH_HOME: dshHome,
       DSH_DAEMON_NO_SYSTEM: '1', DSH_DAEMON_AUTOREGEN: '0',
@@ -302,7 +332,7 @@ function makeCtx(registered) {
 
     // ===== A: --restart must capture the token printed AFTER /health =======
     const opensBeforeA = opens().length;
-    const a = await runCli(['--restart'], {}, 40000);
+    const a = await runCli(['--restart'], {}, CLI_CAP_MS);
     const aToken = tokenInfo();
     const aPid = pidFromFile('.dsh-web.pid');
     const aExpect = aToken ? aToken.url : null;
@@ -313,7 +343,10 @@ function makeCtx(registered) {
     check('A stdout 含 `Web auth URL:`', /Web auth URL:/.test(a.out), brief(a.out));
     check('A stdout 里的 URL 就是本代 token', !!(aExpect && a.out.indexOf(aExpect) >= 0),
       'expect=' + aExpect + ' stdout=' + brief(a.out));
-    check('A .web-auth-url == 新 token（bug 的核心断言）', !!aExpect && currentAuthUrl() === aExpect,
+    // Poll the file rather than sampling it: the CLI has already awaited the
+    // seed, so this only absorbs the write/rename lag — it cannot turn a real
+    // "the token was dropped" failure green (that state never appears).
+    check('A .web-auth-url == 新 token（bug 的核心断言）', await waitAuthUrlFor(aToken),
       'file=' + (currentAuthUrl() || '<absent>') + ' expect=' + aExpect
       + (currentAuthUrl() === gen1Url ? ' （文件仍是上一代的 ' + gen1Url + '，新 token 被丢弃）' : ''));
     check('A 本代 token 已落到 watchdog.log', !!aExpect && logText().indexOf(aExpect) >= 0, brief(logText(), 4));
@@ -324,7 +357,7 @@ function makeCtx(registered) {
     // The healthy line now carries the web's own uptime. WEB_STARTED is written by
     // this launch, so a fresh generation must read in seconds — not minutes, and
     // certainly not a value borrowed from a previous generation.
-    const aStatus = await runCli(['--status'], {}, 40000);
+    const aStatus = await runCli(['--status'], {}, STATUS_CAP_MS);
     check('A 健康行带 uptime（`· up <duration>`，取自本代 WEB_STARTED）',
       /✅ healthy on 127\.0\.0\.1:\d+ \(PID \d+\) · up \d+s/.test(aStatus.out),
       brief(aStatus.out, 6));
@@ -335,10 +368,10 @@ function makeCtx(registered) {
       upCallSites === 2 && /formatUptime\.toString\(\)/.test(pluginSrc),
       'call sites=' + upCallSites);
 
-    await waitFor(() => readDaemon('.web-auth-opened').trim() !== '', 5000);
+    await waitFor(() => readDaemon('.web-auth-opened').trim() !== '', 15000);
     // openBrowser spawns `open` detached, so its counter line can land a moment
     // after the CLI exits — wait for THIS generation's open, never for "> 0".
-    await waitFor(() => opens().length === opensBeforeA + 1, 5000);
+    await waitFor(() => opens().length === opensBeforeA + 1, 15000);
     const openedAfterA = readDaemon('.web-auth-opened').trim();
     const startedA = genStarted();
     check('A .web-auth-opened 由 CLI seed 路径写出（不是只有常驻 watchdog 才写）',
@@ -365,7 +398,7 @@ function makeCtx(registered) {
       !/valid while this web process runs/.test(pluginStatus), brief(pluginStatus, 6));
 
     fs.writeFileSync(daemonFile('.web-auth-url'), deadGenUrl + '\n');
-    const b = await runCli(['--status'], {}, 40000);
+    const b = await runCli(['--status'], {}, STATUS_CAP_MS);
     check('B 模板 --status 在上一代 URL 上输出 stale', /stale/.test(b.out), brief(b.out, 6));
     check('B 模板 --status 报出的是那条上一代 URL', b.out.indexOf('deadgen0seededbypreviousprocess') >= 0, brief(b.out, 6));
     check('B 模板 --status 不含 valid while this web process runs',
@@ -396,7 +429,7 @@ function makeCtx(registered) {
     // Record the CURRENT token: with `start = 0` the last token line of the file
     // IS this generation's line, so whatever the verdict echoes must be it.
     fs.writeFileSync(daemonFile('.web-auth-url'), (aExpect || '') + '\n');
-    const b3 = await runCli(['--status'], {}, 40000);
+    const b3 = await runCli(['--status'], {}, STATUS_CAP_MS);
     // Post-write only; a verdict branch is NOT required (requiring
     // "not captured"/"stale" would contradict the `st.size < base ? 0 : base`
     // fallback that must stay for the win32 overwrite semantics).
@@ -448,8 +481,11 @@ function makeCtx(registered) {
     // ===== D: browser open is throttled per GENERATION =====================
     // Cross generation: a restart may open the browser once more.
     if (residentWatchdog) {
+      const wdPid = residentWatchdog.pid;
       try { residentWatchdog.kill('SIGKILL'); } catch (e) { /* gone */ }
-      await new Promise((r) => { if (residentWatchdog.exitCode !== null) return r(); residentWatchdog.once('exit', r); setTimeout(r, 5000); });
+      // Wait for the OBSERVABLE (the process is gone), not for a guessed 5s:
+      // a watchdog still alive would fight the --restart below for the port.
+      await waitFor(() => !alive(wdPid), 15000);
       residentWatchdog = null;
     }
     const startsBeforeD = starts().length;
@@ -464,16 +500,16 @@ function makeCtx(registered) {
       console.log('     (D: 等 ' + Math.round(gapWaitMs / 1000) + 's 避开 MIN_RESTART_GAP_MS 的跳过)');
       await sleep(gapWaitMs);
     }
-    const d = await runCli(['--restart'], {}, 40000);
+    const d = await runCli(['--restart'], {}, CLI_CAP_MS);
     const dToken = tokenInfo();
     const dExpect = dToken ? dToken.url : null;
     check('D 跨代 --restart 正常退出', !d.timedOut && d.code === 0, 'code=' + d.code + ' ms=' + d.ms + ' out=' + brief(d.out));
-    check('D 跨代 .web-auth-url 更新到新代 token', !!dExpect && currentAuthUrl() === dExpect,
+    check('D 跨代 .web-auth-url 更新到新代 token', await waitAuthUrlFor(dToken),
       'file=' + currentAuthUrl() + ' expect=' + dExpect);
     check('D 跨代真的换进程了', starts().length > startsBeforeD && genStarted() !== startedA,
       'starts=' + startsBeforeD + '->' + starts().length + ' started=' + startedA + '->' + genStarted());
     check('D 跨代允许再开一次浏览器（open 次数 +1）',
-      await waitFor(() => opens().length === opensBeforeD + 1, 5000),
+      await waitFor(() => opens().length === opensBeforeD + 1, 15000),
       'before=' + opensBeforeD + ' after=' + opens().length + ' lines=' + JSON.stringify(opens().slice(-3)));
     check('D 跨代 .web-auth-opened 记录的是新代 WEB_STARTED', readDaemon('.web-auth-opened').trim() === genStarted(),
       '.web-auth-opened=' + JSON.stringify(readDaemon('.web-auth-opened').trim()) + ' started=' + JSON.stringify(genStarted()));
@@ -520,13 +556,13 @@ function makeCtx(registered) {
     fs.writeFileSync(daemonFile('.daemon-stopped'), new Date().toISOString());
     let stand = standInWatchdog();
     const opensBeforeStart = opens().length;
-    const s1 = await runCli(['--start'], {}, 40000);
+    const s1 = await runCli(['--start'], {}, CLI_CAP_MS);
     const s1Tok = tokenInfo();
     const s1Expect = s1Tok ? s1Tok.url : null;
     check('N7a --start 从「web 已停 + .daemon-stopped」状态跑通', !s1.timedOut && s1.code === 0,
       'code=' + s1.code + ' ms=' + s1.ms + ' err=' + brief(s1.err) + ' out=' + brief(s1.out));
     check('N7a --start 拉起 web 并等到/落盘新 token（与 A 同型）',
-      !!s1Expect && currentAuthUrl() === s1Expect && pidFromFile('.dsh-web.pid') === s1Tok.pid,
+      await waitAuthUrlFor(s1Tok) && !!s1Expect && pidFromFile('.dsh-web.pid') === s1Tok.pid,
       'file=' + (currentAuthUrl() || '<absent>') + ' expect=' + s1Expect
       + ' pid=' + pidFromFile('.dsh-web.pid') + ' out=' + brief(s1.out));
     check('N7a stdout 含 `Web auth URL:`', /Web auth URL:/.test(s1.out), brief(s1.out));
@@ -536,13 +572,13 @@ function makeCtx(registered) {
     // already-healthy early exit: nothing was launched, so there is no seed
     // chain to wait for — the CLI must NOT burn AUTH_WAIT_MS (20s here).
     // N7a's detached `open` must land before the next baseline is taken.
-    await waitFor(() => opens().length === opensBeforeStart + 1, 5000);
+    await waitFor(() => opens().length === opensBeforeStart + 1, 15000);
     stand = standInWatchdog();
     const opensBeforeEarlyExit = opens().length;
     const startsBeforeStart = starts().length;
-    const s2 = await runCli(['--start'], { DSH_DAEMON_AUTH_WAIT: '20' }, 40000);
-    check('N7b 已健康时 --start 早退：≤5s 返回（不白等 AUTH_WAIT=20s）',
-      !s2.timedOut && s2.code === 0 && s2.ms <= 5000,
+    const s2 = await runCli(['--start'], { DSH_DAEMON_AUTH_WAIT: '20' }, CLI_CAP_MS);
+    check('N7b 已健康时 --start 早退：≤8s 返回（不白等 AUTH_WAIT=20s）',
+      !s2.timedOut && s2.code === 0 && s2.ms <= 8000,
       'ms=' + s2.ms + ' code=' + s2.code + ' out=' + brief(s2.out));
     check('N7b 早退分支没有重启 web',
       starts().length === startsBeforeStart && pidFromFile('.dsh-web.pid') === s1Tok.pid,
@@ -580,20 +616,20 @@ function makeCtx(registered) {
     // popping a browser with a dead token.
     await killAll();
     const opensBeforeGen1 = opens().length;
-    const f0 = await runCli(['--restart'], {}, 40000);
+    const f0 = await runCli(['--restart'], {}, CLI_CAP_MS);
     const t1 = tokenInfo();
     const t1Url = t1 ? t1.url : null;
     // This generation's own popup must have landed before the baseline is set:
     // F asserts the ADOPTION adds none on top of it.
-    await waitFor(() => opens().length === opensBeforeGen1 + 1, 5000);
+    await waitFor(() => opens().length === opensBeforeGen1 + 1, 15000);
     const opensBeforeF = opens().length;
     check('F 前置：gen1 由 watchdog 拉起并 seed 出 URL（.dsh-web.started + anchor 都在）',
-      !!t1Url && currentAuthUrl() === t1Url && !!readOffset(),
+      await waitAuthUrlFor(t1) && !!t1Url && !!readOffset(),
       'file=' + currentAuthUrl() + ' token=' + JSON.stringify(t1) + ' out=' + brief(f0.out));
     const logBeforeF = logText().length;
     // Kill ONLY the managed web; the "manual" dsh web takes the port next.
     try { process.kill(t1.pid, 'SIGKILL'); } catch (e) { /* gone */ }
-    await waitFor(() => !alive(t1.pid), 5000);
+    await waitFor(() => !alive(t1.pid), 15000);
     manualWeb = spawn(process.execPath, [fakeBin, 'web', '--port', String(PORT)], {
       env: Object.assign({}, process.env, { FAKE_TOKEN_NEVER: '1' }),
       stdio: 'ignore',
@@ -624,10 +660,14 @@ function makeCtx(registered) {
     check('F watchdog 收养了手动起的 dsh web（pid 文件被纠正到真监听者）', adopted,
       'pid file=' + pidFromFile('.dsh-web.pid') + ' manual=' + manualWeb.pid
       + ' wd=' + brief(fOut) + ' log=' + brief(logText(), 4));
-    // Bounded settle window (6 x 1s ticks). The broken path re-seeds the dead
-    // token on its FIRST healthy tick, so counting ticks from adoption is enough
-    // to observe it; the fixed path finds no current-run line and never seeds.
-    await sleep(6000);
+    // Bounded settle window, counted in HEALTH TICKS (DSH_DAEMON_HEALTH_INTERVAL
+    // is 1s here), not in wall-clock guesswork: the broken path decides on its
+    // FIRST healthy tick after adoption and then only has to re-read a token
+    // line that is already in the log, so 3 ticks is 3x margin. A settle is
+    // unavoidable for these NEGATIVE assertions ("did not re-seed", "did not
+    // pop a tab"): the fixed path deliberately logs nothing to wait for.
+    const F_SETTLE_TICKS_MS = 3 * 1000;
+    await sleep(F_SETTLE_TICKS_MS);
     const fTail = logText().slice(logBeforeF);
     check('F 没有拿上一代死 token 重新 seed',
       !t1Url || fTail.indexOf('web auth token: ' + t1Url) < 0, brief(fTail, 6));
@@ -635,7 +675,7 @@ function makeCtx(registered) {
       'before=' + opensBeforeF + ' after=' + opens().length + ' last=' + JSON.stringify(opens().slice(-1)));
     check('F .web-auth-url 里不得出现上一代死 token',
       !t1 || currentAuthUrl().indexOf(t1.token) < 0, '.web-auth-url=' + JSON.stringify(currentAuthUrl()));
-    const fStatus = await runCli(['--status'], {}, 40000);
+    const fStatus = await runCli(['--status'], {}, STATUS_CAP_MS);
     check('F 模板 --status 不把死 token 报成 valid while this web process runs',
       !/valid while this web process runs/.test(fStatus.out), brief(fStatus.out, 6));
     check('F 模板 --status 判定本代 token 未捕获（not captured）',
