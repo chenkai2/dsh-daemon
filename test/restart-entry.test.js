@@ -342,11 +342,19 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       && t.restartConfirmMessages(0).length === 1
       && t.restartConfirmMessages(3).length === 2
       && t.restartConfirmMessages(3)[1].indexOf('3 个') !== -1);
-    check('the outcome plan only reloads on healthy',
+    // Null-safe: on the pre-change code there is no `settled` plan at all, and a
+    // TypeError here would abort the file instead of reporting a readable FAIL.
+    const planOf = (phase) => ((typeof t.restartOutcomePlan === 'function' ? t.restartOutcomePlan(phase) : null) || {});
+    check('the outcome plan reloads on settled, NOT on healthy (healthy is the middle rung)',
       typeof t.restartOutcomePlan === 'function'
-      && t.restartOutcomePlan('healthy').reload === true
-      && t.restartOutcomePlan('failed').reload === false
+      && planOf('settled').reload === true
+      && t.restartOutcomePlan('healthy') === null
+      && t.restartOutcomePlan('consumed') === null
+      && planOf('failed').reload === false
       && t.restartOutcomePlan('requested') === null);
+    check('the degrade rule is a bounded grace that still reloads (never hangs, never claims failure)',
+      typeof t.SETTLE_GRACE_MS === 'number' && t.SETTLE_GRACE_MS > 0 && t.SETTLE_GRACE_MS <= 120000
+      && planOf('degraded').reload === true && String(planOf('degraded').detail || '').indexOf('插件就绪') !== -1);
     check('the fallback poll window is at least 8 minutes (server sends the real one)',
       typeof t.DEFAULT_POLL_TIMEOUT_MS === 'number' && t.DEFAULT_POLL_TIMEOUT_MS >= 8 * 60 * 1000);
 
@@ -378,10 +386,18 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       } catch (e) { error = String((e && e.message) || e); }
       return { done, updates, at, error };
     }
-    const healthyRun = await runStatusWatch(['requested', 'consumed', 'healthy']);
-    check('status flow: requested -> consumed -> healthy ends in healthy',
-      !healthyRun.error && healthyRun.done.length === 1 && healthyRun.done[0] === 'healthy',
-      JSON.stringify({ done: healthyRun.done.slice(0, 3), updates: healthyRun.updates.slice(0, 5), at: healthyRun.at, error: healthyRun.error }));
+    const settledRun = await runStatusWatch(['requested', 'consumed', 'healthy', 'settled']);
+    check('status flow: requested -> consumed -> healthy -> settled ends in settled (the only reload)',
+      !settledRun.error && settledRun.done.length === 1 && settledRun.done[0] === 'settled'
+      && settledRun.updates.indexOf('healthy') !== -1,
+      JSON.stringify({ done: settledRun.done.slice(0, 3), updates: settledRun.updates.slice(0, 6), at: settledRun.at, error: settledRun.error }));
+    // The whole point: `healthy` alone must NOT reload. A pre-change client ends
+    // this run at the third tick with 'healthy'.
+    const healthyOnlyRun = await runStatusWatch(['requested', 'consumed', 'healthy']);
+    check('status flow: healthy alone keeps waiting, then degrades after the grace (still a reload)',
+      !healthyOnlyRun.error && healthyOnlyRun.done.length === 1 && healthyOnlyRun.done[0] === 'degraded'
+      && healthyOnlyRun.updates.indexOf('healthy') !== -1,
+      JSON.stringify({ done: healthyOnlyRun.done.slice(0, 3), updates: healthyOnlyRun.updates.slice(0, 6), at: healthyOnlyRun.at, error: healthyOnlyRun.error }));
     const failedRun = await runStatusWatch(['failed']);
     check('status flow: failed ends in failed (no reload)', !failedRun.error && failedRun.done[0] === 'failed',
       JSON.stringify({ done: failedRun.done.slice(0, 3), error: failedRun.error }));
@@ -491,14 +507,31 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     const happyPage = await runPage({
       activity: { agentsRunning: 1, jobsRunning: 0 },
       post: { ok: true, nonce: 'page-nonce', pollTimeoutMs: 600000 },
-      phases: ['requested', 'consumed', 'healthy'], confirms: [true, true],
+      phases: ['requested', 'consumed', 'healthy', 'settled'], confirms: [true, true],
     });
-    check('page: busy machine asks twice, then reloads on the nonce healthy phase',
+    check('page: busy machine asks twice, then reloads on the nonce settled phase',
       !happyPage.error && happyPage.confirmations.length === 2 && happyPage.confirmations[1].indexOf('1 个') !== -1
       && happyPage.reloads === 1 && happyPage.elements.msg.textContent.indexOf('重启完成') !== -1,
       JSON.stringify({ confirms: happyPage.confirmations, reloads: happyPage.reloads, msg: happyPage.elements.msg.textContent }));
     check('page polls the nonce-scoped status endpoint',
       happyPage.calls.some((c) => c.url.indexOf('/dsh-daemon/restart-status?nonce=page-nonce') === 0));
+    // The inline copy of the outcome logic is DUPLICATED code: `healthy` alone
+    // must wait for the settle grace here too, then degrade into a reload with
+    // the honest message (a pre-change page reloads on the first `healthy`).
+    const healthyOnlyPage = await runPage({
+      activity: { agentsRunning: 0, jobsRunning: 0 },
+      post: { ok: true, nonce: 'page-healthy-only', pollTimeoutMs: 600000 },
+      phases: ['requested', 'consumed', 'healthy'], confirms: [true],
+    });
+    check('page: healthy alone waits for the settle grace, then reloads with the degrade message',
+      !healthyOnlyPage.error && healthyOnlyPage.reloads === 1
+      && healthyOnlyPage.elements.msg.textContent.indexOf('插件就绪') !== -1
+      && healthyOnlyPage.calls.filter((c) => c.url.indexOf('/dsh-daemon/restart-status') === 0).length >= 55,
+      JSON.stringify({
+        reloads: healthyOnlyPage.reloads,
+        polls: healthyOnlyPage.calls.filter((c) => c.url.indexOf('/dsh-daemon/restart-status') === 0).length,
+        msg: healthyOnlyPage.elements.msg.textContent,
+      }));
     const failedPage = await runPage({
       activity: { agentsRunning: 0, jobsRunning: 0 },
       post: { ok: true, nonce: 'page-fail', pollTimeoutMs: 600000 },
