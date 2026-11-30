@@ -35,6 +35,8 @@ const lockFile = path.join(daemonDir, '.daemon-restart.lock');
 const watchdogPidFile = path.join(daemonDir, '.dsh-watchdog.pid');
 const webPidFile = path.join(daemonDir, '.dsh-web.pid');
 const webMarker = path.join(tmp, 'fake-web.events');
+const tokenDelayFile = path.join(tmp, 'fake-web.token-delay');
+const tokenSuppressFile = path.join(tmp, 'fake-web.suppress-token');
 const fakeDir = path.join(tmp, 'fake-dsh');
 const fakeBin = path.join(fakeDir, 'lib', 'bin.js');
 const binDir = path.join(tmp, 'bin');
@@ -75,9 +77,20 @@ fs.writeFileSync(fakeBin, [
   "  if (req.url === '/manifest.webmanifest') { res.writeHead(200); res.end('{}'); return; }",
   "  res.writeHead(401); res.end('auth');",
   "});",
+  "// Token line = the readiness signal (dsh prints it once the plugin loader",
+  "// settles). Both knobs are files so one resident watchdog can serve cases:",
+  "//   FAKE_WEB_TOKEN_DELAY_FILE  -> milliseconds before the line is printed",
+  "//   FAKE_WEB_TOKEN_SUPPRESS    -> when that path exists, print no line at all",
+  "const tokenDelay = (function () {",
+  "  try { const f = process.env.FAKE_WEB_TOKEN_DELAY_FILE; const n = f ? Number(FS.readFileSync(f, 'utf8').trim()) : NaN; return (!isNaN(n) && n >= 0) ? n : 100; } catch (e) { return 100; }",
+  "})();",
+  "const tokenSuppressed = (function () {",
+  "  try { const f = process.env.FAKE_WEB_TOKEN_SUPPRESS; return !!(f && FS.existsSync(f)); } catch (e) { return false; }",
+  "})();",
   "server.listen(port, '127.0.0.1', () => {",
   "  log('start');",
-  "  setTimeout(() => { console.log('dsh web: http://127.0.0.1:' + port + '/?token=tok_' + process.pid); }, 100);",
+  "  if (tokenSuppressed) { log('no-token'); return; }",
+  "  setTimeout(() => { console.log('dsh web: http://127.0.0.1:' + port + '/?token=tok_' + process.pid); }, tokenDelay);",
   "});",
   "process.on('SIGTERM', () => { log('sigterm'); try { server.close(); } catch (e) {} process.exit(0); });",
 ].join('\n') + '\n');
@@ -163,10 +176,15 @@ function reap() {
       DSH_DAEMON_AUTO_UPDATE: '0',
       DSH_DAEMON_OPEN_BROWSER: '0',
       FAKE_WEB_MARKER: webMarker,
+      // One resident watchdog serves every case, so the fake web reads its
+      // token behaviour from files instead of from this env (see fakeBin).
+      FAKE_WEB_TOKEN_DELAY_FILE: tokenDelayFile,
+      FAKE_WEB_TOKEN_SUPPRESS: tokenSuppressFile,
     });
     fs.mkdirSync(home, { recursive: true });
     fs.mkdirSync(logDir, { recursive: true });
     fs.writeFileSync(webMarker, '');
+    fs.writeFileSync(tokenDelayFile, '100', 'utf8');
 
     // ---- install through the real tool (in-process) ----------------------
     const registered = [];
@@ -208,7 +226,10 @@ function reap() {
 
     const logBeforeResident = logText().length;
     resident = spawn(process.execPath, [watchdogJs], {
-      env: Object.assign({}, process.env, { DSH_DAEMON_AUTH_WAIT: '1', DSH_DAEMON_OPEN_BROWSER: '0' }),
+      // AUTH_WAIT is the bounded auth wait the `settled` rung reuses (6s here so
+      // the healthy -> settled transition and the no-token expiry are both
+      // observable). A token printed within it settles immediately.
+      env: Object.assign({}, process.env, { DSH_DAEMON_AUTH_WAIT: '6', DSH_DAEMON_OPEN_BROWSER: '0' }),
       stdio: 'ignore', detached: true,
     });
     const booted = await waitFor(() => {
@@ -229,8 +250,8 @@ function reap() {
       + ' \\(gen \\d+\\) trigger=request-file nonce=req1').test(logText()), 20000);
     check('the judgeable result line names this restart', done1, logText().slice(-400));
     check('the request file is consumed BEFORE the tick finishes', !fs.existsSync(requestFile));
-    const st1 = await waitFor(() => { const s = readJson(statusFile); return !!s && s.nonce === 'req1' && s.phase === 'healthy'; }, 15000);
-    check('status is healthy for nonce req1 and carries the new generation', st1
+    const st1 = await waitFor(() => { const s = readJson(statusFile); return !!s && s.nonce === 'req1' && s.phase === 'settled'; }, 20000);
+    check('status is settled for nonce req1 and carries the new generation', st1
       && Number((readJson(statusFile) || {}).gen) > 0, JSON.stringify(readJson(statusFile)));
     check('exactly one new web generation was started', starts() === before + 1, before + ' -> ' + starts());
     const startsAfterReq1 = starts();
@@ -251,8 +272,8 @@ function reap() {
       && new RegExp('\\[restart\\] done: healthy on 127\\.0\\.0\\.1:' + PORT
         + ' \\(gen \\d+\\) trigger=request-file nonce=req2').test(logText()), 25000);
     check('a dead-owner lock is reclaimed and the request restarts exactly once', done2, logText().slice(-600));
-    check('the killed-spawn request is gone and its status is healthy', !fs.existsSync(requestFile)
-      && (readJson(statusFile) || {}).nonce === 'req2' && (readJson(statusFile) || {}).phase === 'healthy',
+    check('the killed-spawn request is gone and its status is settled', !fs.existsSync(requestFile)
+      && (readJson(statusFile) || {}).nonce === 'req2' && (readJson(statusFile) || {}).phase === 'settled',
       JSON.stringify(readJson(statusFile)));
     check('exactly one generation for req2 (no loop)', starts() === before2 + 1, before2 + ' -> ' + starts());
     const startsAfterReq2 = starts();
@@ -292,7 +313,7 @@ function reap() {
       const st = readJson(statusFile);
       return !!st && st.nonce === 'skip1' && st.phase === 'skipped';
     }, 15000);
-    check('a fresh (<15s) generation reports skipped, not healthy, and does not restart',
+    check('a fresh (<15s) generation reports skipped, never settled, and does not restart',
       skipped && starts() === beforeSkip && !fs.existsSync(requestFile),
       'status=' + JSON.stringify(readJson(statusFile)) + ' starts=' + beforeSkip + '->' + starts());
     check('the skipped outcome is logged honestly',
@@ -324,8 +345,84 @@ function reap() {
     const heldDone = await waitFor(() => /\[restart\] done: healthy .*nonce=held1/.test(logText()), 20000);
     check('after the lock is released the same request is consumed exactly once',
       heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
-      && (readJson(statusFile) || {}).nonce === 'held1' && (readJson(statusFile) || {}).phase === 'healthy',
+      && (readJson(statusFile) || {}).nonce === 'held1' && (readJson(statusFile) || {}).phase === 'settled',
       'starts=' + beforeHeld + '->' + starts() + ' status=' + JSON.stringify(readJson(statusFile)));
+
+    // ---- `settled`: /health 200 is NOT "the GUI is usable" ----------------
+    // Measured on the live machine: +3.05s to "launched dsh web", +20.3s to
+    // "web auth token captured" — the plugin loader settles in between, and dsh
+    // prints its token line only afterwards. The watchdog writes `.web-auth-url`
+    // at that moment, so THAT is the readiness signal the page waits for.
+    const phaseIs = (nonce, phase) => {
+      const s = readJson(statusFile);
+      return !!s && s.nonce === nonce && s.phase === phase;
+    };
+    // Backdate the generation stamp instead of sleeping out MIN_RESTART_GAP_MS.
+    const armRestart = (nonce) => {
+      fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 60000), 'utf8');
+      fs.writeFileSync(statusFile, JSON.stringify({ nonce, phase: 'requested', at: new Date().toISOString(), port: PORT }), 'utf8');
+      fs.writeFileSync(requestFile, JSON.stringify({ nonce, port: PORT, at: Date.now(), source: 'test' }), 'utf8');
+    };
+    try { fs.unlinkSync(tokenSuppressFile); } catch (e) { /* absent */ }
+    fs.writeFileSync(tokenDelayFile, '3000', 'utf8');
+    armRestart('settle1');
+    const sawHealthy1 = await waitFor(() => phaseIs('settle1', 'healthy'), 25000);
+    const sawSettled1 = await waitFor(() => phaseIs('settle1', 'settled'), 25000);
+    check('status climbs healthy -> settled when this generation\'s auth token appears',
+      sawHealthy1 && sawSettled1 && Number((readJson(statusFile) || {}).gen) > 0
+      && (readJson(statusFile) || {}).settledBy === 'token',
+      'healthy=' + sawHealthy1 + ' settled=' + sawSettled1 + ' status=' + JSON.stringify(readJson(statusFile)));
+
+    // No token is coming (dsh older than DSH_TOKEN_AUTH_MIN, or a token line
+    // that never arrives): the bounded auth wait is the settle point, so the
+    // page is never stuck on `healthy` forever. AUTH_WAIT is 6s here.
+    fs.writeFileSync(tokenDelayFile, '0', 'utf8');
+    fs.writeFileSync(tokenSuppressFile, '1', 'utf8');
+    armRestart('settle2');
+    const sawHealthy2 = await waitFor(() => phaseIs('settle2', 'healthy'), 25000);
+    const healthyAt2 = Date.now();
+    const sawSettled2 = await waitFor(() => phaseIs('settle2', 'settled'), 25000);
+    const waitedMs2 = Date.now() - healthyAt2;
+    check('without a token the record settles as settledBy=timeout after the bounded auth wait',
+      sawHealthy2 && sawSettled2 && waitedMs2 >= 3000 && waitedMs2 <= 15000
+      && (readJson(statusFile) || {}).settledBy === 'timeout',
+      'healthy=' + sawHealthy2 + ' settled=' + sawSettled2 + ' waitedMs=' + waitedMs2
+      + ' status=' + JSON.stringify(readJson(statusFile)));
+
+    // A newer press owns the status file: this flow's settle attempt must not
+    // advance it. The fixture must stay on the SAME rung (healthy) and the SAME
+    // generation, otherwise the phase/gen checks alone would refuse it and the
+    // nonce guard would never be exercised.
+    armRestart('settle3');
+    const sawHealthy3 = await waitFor(() => phaseIs('settle3', 'healthy'), 25000);
+    const gen3 = (readJson(statusFile) || {}).gen;
+    fs.writeFileSync(statusFile, JSON.stringify({
+      nonce: 'newpress', phase: 'healthy', gen: gen3, at: new Date().toISOString(), port: PORT, source: 'test',
+    }), 'utf8');
+    await sleep(9000);
+    const afterThird = readJson(statusFile);
+    check('a newer press\'s record is never advanced by the older flow',
+      sawHealthy3 && !!afterThird && afterThird.nonce === 'newpress' && afterThird.phase === 'healthy'
+      && !afterThird.settledBy,
+      'healthy=' + sawHealthy3 + ' gen=' + gen3 + ' status=' + JSON.stringify(afterThird));
+
+    // Generation guard (the one that a newer LAUNCH must trip): the flow settled
+    // `healthy` for generation G; a self-heal relaunch mints G'. Settling then
+    // would speak for a process this flow never watched, so the record must stay
+    // on `healthy` — which is exactly the record the page degrades on after 60s
+    // (test/restart-entry.test.js drives that path), never a fake success.
+    armRestart('settle4');
+    const sawHealthy4 = await waitFor(() => phaseIs('settle4', 'healthy'), 25000);
+    const gen4 = (readJson(statusFile) || {}).gen;
+    fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 120000), 'utf8');
+    await sleep(9000);
+    const afterFourth = readJson(statusFile);
+    check('a generation change under the flow is not settled (record stays healthy)',
+      sawHealthy4 && !!afterFourth && afterFourth.nonce === 'settle4' && afterFourth.phase === 'healthy'
+      && !afterFourth.settledBy && String(afterFourth.gen) === String(gen4),
+      'healthy=' + sawHealthy4 + ' gen=' + gen4 + ' status=' + JSON.stringify(afterFourth));
+    try { fs.unlinkSync(tokenSuppressFile); } catch (e) { /* absent */ }
+    fs.writeFileSync(tokenDelayFile, '100', 'utf8');
 
   } finally {
     reap();
