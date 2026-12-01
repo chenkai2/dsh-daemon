@@ -457,6 +457,39 @@ node test/run-suite.js --slowest 5            # 汇总多列几个最慢文件�
 不变，但超时能点名是**哪个窗口**卡住了）：
 
 ```
+
+### 并发跑测试：`--jobs N`
+
+`npm run test:ci` 默认串行（`--jobs 1`）。加 `--jobs N` 后最多 N 个文件同时在飞，**每个文件一个子进程**：
+
+```bash
+npm run test:ci -- --jobs 3
+node test/run-suite.js --jobs 3 --only pluginless-health-   # 只跑某一族
+```
+
+- **只能是子进程**：测试沙箱（`HOME` / `DSH_HOME` / `PATH` / `FAKE_WEB_MARKER`）是通过
+  `process.env` 传给子进程的，`test/lib/pluginless-harness.js` 的 `createSandbox()` 还带
+  「一个进程只能一个 sandbox」的守卫。所以**不要**改成 `worker_threads` 或同进程多文件加载，
+  否则环境变量会互相覆盖，`starts()` / `opens()` 的计数会跨文件串味。
+- 输出不交错：每个子进程的 stdout/stderr **攒到该文件结束时整块打印**，`=== PASS/FAIL/TIMEOUT`
+  banner 与 `[FAIL]` 行仍然连续可读；汇总、`RESULT:`、`slowest N` 与串行完全一致。
+- **锚点等待随并发缩放**：`ANCHOR_WAIT_MS`（45s）在 `--jobs > 1` 时按 `min(jobs, 3)` 放大
+  （上限 135s），失败文案会写明「已缩放」。否则忙时「锚点没等到」会伪装成普通断言失败。
+- `--timeout` / `--budget` 在 `CI`/`GITHUB_ACTIONS` 下仍然拒绝（这是发布门禁的防拆措施），
+  `--jobs` 则允许——CI 就是它的使用场景。
+
+**验收门禁（2026-12-02 实测，8 vCPU macOS，load ≈ 9）**
+
+| 档位 | 连跑 | 全绿 | 墙钟中位数 | 最慢单文件膨胀 | 结论 |
+|---|---|---|---|---|---|
+| 串行 | 1 | 1 | 9m31s | — | 基线 |
+| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | 通过 |
+| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **采用（publish.yml）** |
+| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | 不采用（runner-self 夹具在负载下反序，已修但未复测 10 次） |
+
+通过标准：连跑全绿、且最慢单文件耗时 ≤ 串行的 **1.20×**、无 TIMEOUT。取通过的最大 N。
+发版墙钟因此从 ~9.5 分钟降到 ~4 分钟；若 CI runner（2 vCPU）上出现膨胀，先降到 `--jobs 2`。
+
 test/pluginless-health-giveup-404.test.js          1m58s   ← G + K + L（K/L 各有一次 15s 重启间隔等待）
 test/pluginless-health-503-restarts.test.js        1m02s
 test/pluginless-health-dead-core.test.js           1m02s
