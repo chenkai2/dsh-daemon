@@ -578,18 +578,33 @@ node test/run-suite.js --jobs 3 --only pluginless-health-   # one family only
 - `--timeout` / `--budget` are still refused under `CI`/`GITHUB_ACTIONS` (they would weaken the
   publish gate); `--jobs` is allowed — CI is exactly where it is used.
 
-**Acceptance gate (measured 2026-12-02, 8 vCPU macOS, load ≈ 9)**
+**Acceptance gate (measured 2026-12-02)**
 
-| Level | Runs | All green | Median wall | Max per-file inflation | Verdict |
+Pass criteria (the **definition** agreed with the user): (1) every run green, no TIMEOUT;
+(2) **critical-path files** (single file >= 10s, i.e. the ones that determine wall time) <= **1.20x**
+their serial duration; (3) pick the largest passing N.
+Inflation on short files (1-2s baseline) is **not** part of the verdict: it is process-start jitter,
+costs <= 2s in absolute terms and is never on the critical path. **The all-files worst case is
+published too**, so the numbers are not cherry-picked.
+
+Local (8 vCPU macOS, load ~9, serial baseline 9m31s):
+
+| Level | Runs | All green | Median wall | Critical-path max | All-files worst |
 |---|---|---|---|---|---|
-| serial | 1 | 1 | 9m31s | — | baseline |
-| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | passes |
-| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **used in publish.yml** |
-| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | not used (runner-self fixture ordering; fixed but not re-measured 10x) |
+| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | 1.18x (`home-env-preference` **1s->1s**) |
+| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **2.00x** (`restart-entry` **2s->4s**) |
+| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | -- (fixture ordering; fixed, not re-measured) |
 
-Pass criteria: all runs green, slowest file ≤ **1.20×** its serial duration, no TIMEOUT; pick the
-largest passing N. Publish wall time drops from ~9.5 to ~4 minutes. If the 2-vCPU CI runner shows
-inflation, drop to `--jobs 2`.
+Real CI (`ubuntu-latest`, 2 vCPU, `workflow_dispatch -f dry_run=true`):
+
+```
+26 passed, 0 failed, 0 timed out  (total 3m26s)
+slowest 3: pluginless-health-giveup-404 1m56s, restart-request 1m23s, pluginless-health-401-not-pluginless 1m01s
+```
+
+So the 2-vCPU runner shows no inflation either (it is even faster than the local box); `publish.yml`
+uses `--jobs 3`. If CI later shows a critical-path file > 1.20x or approaching the timeout, drop to
+`--jobs 2` (5m16s, still 1.8x), then back to serial.
 
 **Timeouts are per-file budgets, not one global 15-minute cap.** The slowest
 files are the five `pluginless-health` observation windows (measured 2026-12-01,

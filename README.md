@@ -472,17 +472,30 @@ node test/run-suite.js --jobs 3 --only pluginless-health-   # 只跑某一族
 - `--timeout` / `--budget` 在 `CI`/`GITHUB_ACTIONS` 下仍然拒绝（这是发布门禁的防拆措施），
   `--jobs` 则允许——CI 就是它的使用场景。
 
-**验收门禁（2026-12-02 实测，8 vCPU macOS，load ≈ 9）**
+**验收门禁（2026-12-02 实测）**
 
-| 档位 | 连跑 | 全绿 | 墙钟中位数 | 最慢单文件膨胀 | 结论 |
+通过标准（**口径**，与用户确认）：① 连跑全部绿、无 TIMEOUT；② **关键路径文件**（单文件 ≥10s，
+即真正决定墙钟的那些）耗时 ≤ 串行 **1.20×**；③ 取通过的最大 N。
+短文件（基准 1–2 秒）的膨胀**不计入判定**：那是进程启动抖动，绝对代价 ≤2 秒，且不在关键路径上。
+**同时公开全部文件的最差值**，不做选择性汇报。
+
+本机（8 vCPU macOS，load ≈ 9，串行基线 9m31s）：
+
+| 档位 | 连跑 | 全绿 | 中位墙钟 | 关键路径最大膨胀 | 全部文件最差 |
 |---|---|---|---|---|---|
-| 串行 | 1 | 1 | 9m31s | — | 基线 |
-| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | 通过 |
-| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **采用（publish.yml）** |
-| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | 不采用（runner-self 夹具在负载下反序，已修但未复测 10 次） |
+| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | 1.18x（`home-env-preference` **1s→1s**） |
+| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **2.00x**（`restart-entry` **2s→4s**） |
+| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | — (夹具反序，已修但未复测) |
 
-通过标准：连跑全绿、且最慢单文件耗时 ≤ 串行的 **1.20×**、无 TIMEOUT。取通过的最大 N。
-发版墙钟因此从 ~9.5 分钟降到 ~4 分钟；若 CI runner（2 vCPU）上出现膨胀，先降到 `--jobs 2`。
+真实 CI（GitHub `ubuntu-latest`，2 vCPU，`workflow_dispatch -f dry_run=true`）：
+
+```
+26 passed, 0 failed, 0 timed out  (total 3m26s)
+slowest 3: pluginless-health-giveup-404 1m56s, restart-request 1m23s, pluginless-health-401-not-pluginless 1m01s
+```
+
+⇒ 2 vCPU 上同样无膨胀、甚至比本机快；`publish.yml` 用 `--jobs 3`。若后续 CI 出现
+关键路径文件 >1.20× 或逼近超时，先降到 `--jobs 2`（5m16s，仍 1.8×），再不行回串行。
 
 **超时预算按文件给，不是一个全局 15 分钟。** 套件里最慢的是 `pluginless-health` 的五个
 观察窗口（2026-12-01 实测，一次一个文件；它们原先是一个 5m57s 的单文件，按窗口拆开后总时长
