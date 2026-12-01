@@ -452,12 +452,6 @@ node test/run-suite.js --slowest 5            # 汇总多列几个最慢文件�
 `TIMEOUT`，**失败也继续**，最后给一张（文件、耗时、结果）汇总表，任意一条不过就以非 0 退出。
 超时按**进程组** kill，测试自己拉起的 watchdog / `dsh web` 不会被留在机器上。
 
-**超时预算按文件给，不是一个全局 15 分钟。** 套件里最慢的是 `pluginless-health` 的五个
-观察窗口（2026-12-01 实测，一次一个文件；它们原先是一个 5m57s 的单文件，按窗口拆开后总时长
-不变，但超时能点名是**哪个窗口**卡住了）：
-
-```
-
 ### 并发跑测试：`--jobs N`
 
 `npm run test:ci` 默认串行（`--jobs 1`）。加 `--jobs N` 后最多 N 个文件同时在飞，**每个文件一个子进程**：
@@ -489,6 +483,12 @@ node test/run-suite.js --jobs 3 --only pluginless-health-   # 只跑某一族
 
 通过标准：连跑全绿、且最慢单文件耗时 ≤ 串行的 **1.20×**、无 TIMEOUT。取通过的最大 N。
 发版墙钟因此从 ~9.5 分钟降到 ~4 分钟；若 CI runner（2 vCPU）上出现膨胀，先降到 `--jobs 2`。
+
+**超时预算按文件给，不是一个全局 15 分钟。** 套件里最慢的是 `pluginless-health` 的五个
+观察窗口（2026-12-01 实测，一次一个文件；它们原先是一个 5m57s 的单文件，按窗口拆开后总时长
+不变，但超时能点名是**哪个窗口**卡住了）：
+
+```
 
 test/pluginless-health-giveup-404.test.js          1m58s   ← G + K + L（K/L 各有一次 15s 重启间隔等待）
 test/pluginless-health-503-restarts.test.js        1m02s

@@ -555,13 +555,6 @@ ends with a (file, duration, result) summary that exits non-zero if anything
 failed. A timeout kills the whole process **group**, so a watchdog / `dsh web`
 the test spawned is not left behind.
 
-**Timeouts are per-file budgets, not one global 15-minute cap.** The slowest
-files are the five `pluginless-health` observation windows (measured 2026-12-01,
-one file at a time; they used to be ONE 5m57s file, so splitting them by window
-leaves the total unchanged while a TIMEOUT now names **which window** hung):
-
-```
-
 ### Running tests in parallel: `--jobs N`
 
 `npm run test:ci` is serial by default (`--jobs 1`). With `--jobs N` up to N files run at once,
@@ -597,6 +590,13 @@ node test/run-suite.js --jobs 3 --only pluginless-health-   # one family only
 Pass criteria: all runs green, slowest file ≤ **1.20×** its serial duration, no TIMEOUT; pick the
 largest passing N. Publish wall time drops from ~9.5 to ~4 minutes. If the 2-vCPU CI runner shows
 inflation, drop to `--jobs 2`.
+
+**Timeouts are per-file budgets, not one global 15-minute cap.** The slowest
+files are the five `pluginless-health` observation windows (measured 2026-12-01,
+one file at a time; they used to be ONE 5m57s file, so splitting them by window
+leaves the total unchanged while a TIMEOUT now names **which window** hung):
+
+```
 
 test/pluginless-health-giveup-404.test.js          1m58s   <- G + K + L (K and L each wait out the 15s restart gap)
 test/pluginless-health-503-restarts.test.js        1m02s
