@@ -517,6 +517,13 @@ node test/config-persistence.test.js            # config.json precedence / upgra
 node test/stop-marker.test.js                   # stop marker survives reinstall; start/uninstall clear it
 node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + spaced paths + PATH advisory
 node test/restart-entry.test.js                 # #11: restart route (202/403/409, no spawn) + control page + client closure factory
+# pluginless-health: five observation windows, one file per window (label -> scenario;
+# the shared fixture lives in test/lib/pluginless-harness.js)
+node test/pluginless-health-giveup-404.test.js         # G+K+L: /health 404 with a live core stops restarting (state file, both verdicts, live PID, a fresh watchdog leaves it alone)
+node test/pluginless-health-503-restarts.test.js       # H: /health 503 is a real fault => restarts as before (>=2 in one window), never pluginless
+node test/pluginless-health-dead-core.test.js          # I: the port is held by a non-dsh process (manifest 404 + / 404) => must still restart, never pluginless
+node test/pluginless-health-404-not-pluginless.test.js # J: manifest 404 but / answers 401 => the deliberately accepted-wide rule: exactly one start and the state file is written
+node test/pluginless-health-401-not-pluginless.test.js # M: /health 401 (auth fence) => gives up, records code=401, both verdicts agree
 ```
 
 The harness runs the real plugin code with real bash/fs and invokes the tool
@@ -548,30 +555,40 @@ ends with a (file, duration, result) summary that exits non-zero if anything
 failed. A timeout kills the whole process **group**, so a watchdog / `dsh web`
 the test spawned is not left behind.
 
-**Timeouts are per-file budgets, not one global 15-minute cap.** One file in the
-suite legitimately dominates it (measured 2026-11-30, mode `ci`):
+**Timeouts are per-file budgets, not one global 15-minute cap.** The slowest
+files are the five `pluginless-health` observation windows (measured 2026-12-01,
+one file at a time; they used to be ONE 5m57s file, so splitting them by window
+leaves the total unchanged while a TIMEOUT now names **which window** hung):
 
 ```
-test/pluginless-health.test.js    5m57s    <- this one file is 6 files' worth
-test/web-auth-refresh.test.js     1m07s
-test/restart-request.test.js        47s    (up to 1m24s when the box is loaded)
-the other 18 files                 < 3s
+test/pluginless-health-giveup-404.test.js          1m58s   <- G + K + L (K and L each wait out the 15s restart gap)
+test/pluginless-health-503-restarts.test.js        1m02s
+test/pluginless-health-dead-core.test.js           1m02s
+test/pluginless-health-404-not-pluginless.test.js  1m02s
+test/pluginless-health-401-not-pluginless.test.js  1m02s
+test/web-auth-refresh.test.js                      1m07s
+test/restart-request.test.js                         47s    (up to 1m24s when the box is loaded)
+the other 19 files                                  < 3s
 ```
 
-A single cap is wrong in both directions: tight enough for a loaded machine
-means `pluginless-health` crosses it and a TIMEOUT reads like a broken test;
-loose enough for that file (25 min) means a genuinely hung 3-second file takes
-25 minutes to be reported. So the runner carries a `PER_FILE_TIMEOUT_MS` table
-that gives **only** the genuinely slow files their own budget (each entry with a
-one-line reason); everything else keeps the 15-minute `DEFAULT_TIMEOUT_MS`.
+A single cap is wrong in both directions: tight enough for a loaded machine means
+these windows cross it and a TIMEOUT reads like a broken test; loose enough for
+them (25 min) means a genuinely hung 3-second file takes 25 minutes to be
+reported. So the runner carries a `PER_FILE_TIMEOUT_MS` table that gives **only**
+the genuinely slow files their own budget (each entry with a one-line reason);
+everything else keeps the 15-minute `DEFAULT_TIMEOUT_MS`. Every window also holds
+one fixed minute of observation (`OBSERVE_MS`), so ~1m is their floor; a budget
+is ~4x the measured time, the same ratio the old single `pluginless-health` entry
+used (5m57s -> 25m).
 
 Precedence, highest first:
 
 1. `--timeout` on the command line — overrides **everything** (the "this box is
    slow today" switch);
 2. `--budget <file-stem>=<ms>` — a one-off budget for one file, repeatable;
-3. the `PER_FILE_TIMEOUT_MS` table (today only `pluginless-health`: 25 min,
-   ~4x its measured time);
+3. the `PER_FILE_TIMEOUT_MS` table (today the five `pluginless-health-*`
+   windows: `giveup-404` 8 min, the other four 5 min each, all ~4x their
+   measured time);
 4. the 15-minute default.
 
 Those two escape hatches are **local only**: when `CI` / `GITHUB_ACTIONS` is set,
@@ -585,7 +602,7 @@ under `--list`, because a budget printed but not in force is the hard bug to
 find.
 
 **A `TIMEOUT` is not a `FAIL`.** The per-file banner prints
-`=== TIMEOUT  test/pluginless-health.test.js  [25m03s]   # killed at its 25m00s budget (per-file)`,
+`=== TIMEOUT  test/pluginless-health-giveup-404.test.js  [08m03s]   # killed at its 8m00s budget (per-file)`,
 `TIMEOUT` is a value of the existing `result` column (side by side with, but
 distinct from, `FAIL`), and a separate block below the table says how long the
 file ran before SIGTERM and which budget it hit — it is **not** listed under
@@ -983,7 +1000,10 @@ Two things that are easy to misread:
   live PID, so you are never shown a dead (and possibly recycled) one. The file is rewritten when the
   port changes *or the observed code changes* (e.g. 404 → 401), keeping `since` at the first give-up.
 
-**Regression test** `test/pluginless-health.test.js`: a fake web serves
+**Regression test** `test/pluginless-health-*.test.js` (this was one 5m57s file; it is now five
+files, one per observation window — the label -> file -> scenario mapping is in the
+"### Local test" comment block above, and the shared fixture is
+`test/lib/pluginless-harness.js`, with a per-file temp HOME and port): a fake web serves
 `manifest 200 + /health 404` (pluginless ⇒ exactly one start, state file written, both status lines
 identical, ≤1 tab), `manifest 200 + /health 401` (route fenced by auth ⇒ also exactly one start,
 state records `code=401`, both verdicts identical), `manifest 200 + /health 503` (real fault ⇒
