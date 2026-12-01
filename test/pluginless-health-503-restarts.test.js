@@ -11,7 +11,7 @@
 'use strict';
 const fs = require('node:fs');
 const {
-  VERDICT_ALIVE_404, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
+  VERDICT_ALIVE_404, anchorSuffix, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
 } = require('./lib/pluginless-harness');
 
 const sb = createSandbox();
@@ -32,12 +32,14 @@ const check = t.check;
       'listening=' + h.up + ' probed=' + JSON.stringify(h.probed));
     check('H1 a real failure keeps the restart policy: start events >= 2 in the same window',
       h.anchored && h.starts >= 2,
-      'anchored=' + h.anchored + ' starts=' + h.starts + ' events=' + JSON.stringify(sb.webEvents().slice(-5)));
+      'anchored=' + h.anchored + ' starts=' + h.starts
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)) + anchorSuffix(h.anchored));
     check('H2 the 503 path really walked through the failure threshold',
       h.delta.indexOf('failure threshold reached, restarting web server') >= 0, brief(h.delta, 6));
     check('H3 a 503 is NOT classified as pluginless: no .daemon-pluginless',
       h.anchored && !h.stateExists,
-      'anchored=' + h.anchored + ' raw=' + (h.stateExists ? JSON.stringify(sb.readDaemon('.daemon-pluginless')) : '<absent>'));
+      'anchored=' + h.anchored + anchorSuffix(h.anchored)
+      + ' raw=' + (h.stateExists ? JSON.stringify(sb.readDaemon('.daemon-pluginless')) : '<absent>'));
     const hCliStatus = await sb.runCli(['--status'], 60000);
     const hVerdicts = verdictLines(hCliStatus.out);
     check('H4 status does not claim the 404 verdict for a 503',

@@ -16,7 +16,7 @@
 'use strict';
 const fs = require('node:fs');
 const {
-  GIVE_UP_LINE_MATCH, VERDICT_ALIVE_404, brief, captureEvidence, createChecker, createSandbox, runWindow,
+  GIVE_UP_LINE_MATCH, VERDICT_ALIVE_404, anchorSuffix, brief, captureEvidence, createChecker, createSandbox, runWindow,
   verdictLines,
 } = require('./lib/pluginless-harness');
 
@@ -36,7 +36,8 @@ const check = t.check;
       'listening=' + j.up + ' probed=' + JSON.stringify(j.probed));
     check('J1 KNOWN-WIDE rule (deliberately accepted): a 401 on / still counts as liveness => start events === 1',
       j.anchored && j.starts === 1,
-      'anchored=' + j.anchored + ' starts=' + j.starts + ' events=' + JSON.stringify(sb.webEvents().slice(-5)));
+      'anchored=' + j.anchored + ' starts=' + j.starts
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)) + anchorSuffix(j.anchored));
     check('J2 the give-up state is written for this combination too',
       !!j.state && j.state.code === 404,
       'raw=' + (j.stateExists ? JSON.stringify(sb.readDaemon('.daemon-pluginless')) : '<absent>'));

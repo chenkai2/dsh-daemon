@@ -14,7 +14,7 @@
 'use strict';
 const fs = require('node:fs');
 const {
-  VERDICT_ALIVE_404, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
+  VERDICT_ALIVE_404, anchorSuffix, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
 } = require('./lib/pluginless-harness');
 
 const sb = createSandbox();
@@ -33,12 +33,14 @@ const check = t.check;
       'listening=' + i.up + ' probed=' + JSON.stringify(i.probed));
     check('I1 a non-dsh listener still gets restarted: start events >= 2 (the fix must not wedge it)',
       i.anchored && i.starts >= 2,
-      'anchored=' + i.anchored + ' starts=' + i.starts + ' events=' + JSON.stringify(sb.webEvents().slice(-5)));
+      'anchored=' + i.anchored + ' starts=' + i.starts
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)) + anchorSuffix(i.anchored));
     check('I2 the failure threshold path really ran',
       i.delta.indexOf('failure threshold reached, restarting web server') >= 0, brief(i.delta, 6));
     check('I3 no .daemon-pluginless: a dead core is a real fault, not "plugin missing"',
       i.anchored && !i.stateExists,
-      'anchored=' + i.anchored + ' raw=' + (i.stateExists ? JSON.stringify(sb.readDaemon('.daemon-pluginless')) : '<absent>'));
+      'anchored=' + i.anchored + anchorSuffix(i.anchored)
+      + ' raw=' + (i.stateExists ? JSON.stringify(sb.readDaemon('.daemon-pluginless')) : '<absent>'));
     check('I4 the log never claims `dsh web is alive` for a listener that fails the core probe',
       i.delta.indexOf('dsh web is alive') < 0, brief(i.delta, 6));
     const iCliStatus = await sb.runCli(['--status'], 60000);
