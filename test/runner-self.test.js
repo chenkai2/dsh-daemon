@@ -15,6 +15,11 @@
 //   5. per-file timeout budgets: a file over ITS OWN budget times out while the
 //      other files keep the default, `--timeout` beats that budget, and the
 //      summary's slow tail names the right files in the right order.
+//   6. `--jobs N`: validation (exit 2), real concurrency (wall clock, not a
+//      claim), the per-file verdicts surviving it (a hang still TIMEOUTs while
+//      its sibling passes), completion-order output blocks that stay
+//      contiguous, a plan-order summary, `--only`, `DSH_TEST_JOBS`, and
+//      `--jobs` being allowed under CI while `--timeout`/`--budget` stay refused.
 //
 // Fast and port-free on purpose: it is part of BOTH npm test and npm run test:ci.
 // All budgets here are milliseconds: the override path is exercised with
@@ -93,6 +98,31 @@ for (const [name, body] of Object.entries({
   '04-fast.test.js': sleepFixture('04-fast', 60),
 })) fs.writeFileSync(path.join(slowDir, name), body);
 
+// --- `--jobs` fixtures -------------------------------------------------------
+// Two files that EACH sleep 1.2s. Serially that is >= 2.4s of wall clock;
+// two-at-a-time is ~1.3s. The gap is the only honest proof that `--jobs`
+// actually overlaps the children instead of just relabelling a serial loop.
+const PAR_SLEEP_MS = 1200;
+const parDir = path.join(tmp, 'parallel');
+fs.mkdirSync(parDir, { recursive: true });
+for (const name of ['01-sleep.test.js', '02-sleep.test.js']) {
+  fs.writeFileSync(path.join(parDir, name), fixtureHead(name.replace('.test.js', ''))
+    // Proves the runner exported DSH_TEST_JOBS to the CHILD, which is what the
+    // pluginless harness scales its anchor wait from.
+    + "\nconsole.log('child sees DSH_TEST_JOBS=' + process.env.DSH_TEST_JOBS);\n"
+    + 'setTimeout(function () { process.exit(0); }, ' + PAR_SLEEP_MS + ');\n');
+}
+
+// A hang in the middle of a concurrent batch: it must still be the ONLY file
+// that TIMEOUTs, and its neighbours must still PASS.
+const jobsHangDir = path.join(tmp, 'jobs-hang');
+fs.mkdirSync(jobsHangDir, { recursive: true });
+for (const [name, body] of Object.entries({
+  '01-pass.test.js': sleepFixture('01-pass', 300),
+  '02-hang.test.js': fixtureHead('02-hang') + "\nconsole.log('fixture 02-hang output: hanging');\nsetInterval(function () {}, 1000);\n",
+  '03-pass.test.js': sleepFixture('03-pass', 300),
+})) fs.writeFileSync(path.join(jobsHangDir, name), body);
+
 // stdout and stderr are kept apart on purpose: the validations below are
 // STDERR lines and a "did the runner warn?" assertion has to read stderr, not
 // a merged blob where a stdout line could satisfy it.
@@ -105,6 +135,8 @@ function runScript(script, args, extraEnv) {
   delete env.CI;
   delete env.GITHUB_ACTIONS;
   Object.assign(env, extraEnv || {});
+  // Wall clock of the whole child, for the `--jobs` concurrency assertion.
+  const startedAt = Date.now();
   const r = spawnSync(process.execPath, [script].concat(args), {
     cwd: root,
     encoding: 'utf8',
@@ -118,6 +150,7 @@ function runScript(script, args, extraEnv) {
     err: String(r.stderr || ''),
     text: String(r.stdout || '') + String(r.stderr || ''),
     timedOut: r.signal === 'SIGTERM',
+    ms: Date.now() - startedAt,
   };
 }
 function runRunner(args, extraEnv) { return runScript(runner, args, extraEnv); }
@@ -136,6 +169,37 @@ function verdict(runText, name) {
     if (line.indexOf('FAIL') >= 0) return 'FAIL';
   }
   return null;
+}
+
+// "This file's output is ONE block": from its `▶` header up to its own `===`
+// verdict line there must be no other file's header (and the line we stop at
+// must be its own verdict). This is the readable-log promise of `--jobs N`: a
+// banner or a `[FAIL]` line can never land in the middle of another file's
+// output, even though the files themselves run at the same time.
+function blockContiguous(runText, name) {
+  const lines = String(runText || '').split('\n');
+  const start = lines.findIndex((l) => l.startsWith('▶ ') && l.indexOf(name) >= 0);
+  if (start < 0) return false;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith('▶ ')) return false;
+    if (lines[i].startsWith('=== ')) return lines[i].indexOf(name) >= 0;
+  }
+  return false;
+}
+
+// The order of the summary table, which must stay PLAN order (not completion
+// order) or "slowest" and "which file is #3" become unreadable.
+function summaryOrder(runText) {
+  const names = [];
+  let inTable = false;
+  for (const line of String(runText || '').split('\n')) {
+    if (/^ result\s+time\s+file$/.test(line)) { inTable = true; continue; }
+    if (!inTable) continue;
+    if (/^ [A-Z]+ +\S+ +\S+\.test\.js$/.test(line)) {
+      names.push(line.trim().split(/\s+/).slice(2).join(' ').replace(/^.*\//, ''));
+    }
+  }
+  return names;
 }
 
 (async () => {
@@ -365,8 +429,119 @@ function verdict(runText, name) {
   check('预算表指向不存在的文件 → 警告（stale warn 本身也被钉住）',
     !!ghostRun && ghostRun.code === 0 && /per-file budget "ghost-file" matches no test file/.test(ghostRun.err),
     ghostRun ? 'code=' + ghostRun.code + ' err=' + brief(ghostRun.err, 3) : 'transform matched nothing');
+  // ===== 13. --jobs: concurrency that keeps every per-file verdict ======
+  // The isolation boundary stays the PROCESS (one child per file); `--jobs`
+  // only decides how many of those children exist at once. Nothing here proves
+  // a worker pool "looks nice" — it proves the wall clock, the verdicts, the
+  // exit code, the summary order and the log shape all survive it.
 
-  console.log(failures ? `\nFAILED (${failures})` : '\nrunner-self tests passed (discovery, continuation past fail/crash/timeout, summary counts, --list, per-file budgets, --timeout precedence, slow tail, override validation + CI gate, budget self-report, table guards)');
+  // (a) An unusable value must be exit 2, never a silent fall back to 1.
+  for (const bad of ['0', '-1', 'abc', '2.5', '9', '', '1e3']) {
+    const r = runRunner(['--jobs', bad, '--list']);
+    check('--jobs ' + JSON.stringify(bad) + ' → exit 2，并写明取值范围',
+      r.code === 2 && /--jobs needs an integer between 1 and 8/.test(r.err) && r.out.indexOf('plan (') < 0,
+      'code=' + r.code + ' out=' + brief(r.out, 2) + ' err=' + brief(r.err, 2));
+  }
+  const jobsNoValue = runRunner(['--list', '--jobs']);
+  check('--jobs 没给值 → exit 2（不是默认 1）',
+    jobsNoValue.code === 2 && /--jobs needs a value/.test(jobsNoValue.err),
+    'code=' + jobsNoValue.code + ' ' + brief(jobsNoValue.err, 2));
+
+  // (b) --list prints the jobs value and still runs nothing.
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const jobsList = runRunner(['--dir', fixtures, '--jobs', '3', '--list']);
+  check('--list 打印 jobs: 3，且一个 fixture 都没跑',
+    jobsList.code === 0 && /^jobs: 3/m.test(jobsList.out) && ranFiles().length === 0,
+    'code=' + jobsList.code + ' ran=' + JSON.stringify(ranFiles()) + ' out=' + brief(jobsList.out, 4));
+  const jobsListSerial = runRunner(['--dir', fixtures, '--list']);
+  check('--list 不给 --jobs 时明确写 jobs: 1（默认值可见，不靠猜）',
+    jobsListSerial.code === 0 && /^jobs: 1$/m.test(jobsListSerial.out), brief(jobsListSerial.out, 4));
+
+  // (c) --jobs is ALLOWED under CI (the publish gate uses it); the local
+  //     escape hatches next to it are still refused, which is the asymmetry
+  //     that must not quietly become "all flags allowed".
+  const ciJobs = runRunner(['--list', '--jobs', '3'], { CI: '1' });
+  check('CI 下 --jobs 允许（发布门禁就是靠它提速的）',
+    ciJobs.code === 0 && /^jobs: 3/m.test(ciJobs.out),
+    'code=' + ciJobs.code + ' ' + brief(ciJobs.err, 2));
+  const ciJobsRun = runRunner(['--dir', parDir, '--jobs', '2', '--timeout', '5000'], { GITHUB_ACTIONS: 'true' });
+  check('CI 下 --jobs 放行但 --timeout 仍被拒：两者不是一起被打开',
+    ciJobsRun.code === 2 && /--timeout refused under CI/.test(ciJobsRun.err) && ranFiles().length === 0,
+    'code=' + ciJobsRun.code + ' err=' + brief(ciJobsRun.err, 2));
+
+  // (d) Real overlap: two 1.2s files under --jobs 2 must finish in well under
+  //     their sum. Margin is generous on purpose (CI runners are 2 vCPU and
+  //     this file itself may be running beside siblings).
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const par = runRunner(['--dir', parDir, '--jobs', '2']);
+  check('--jobs 2：两个文件都执行且都 PASS',
+    par.code === 0 && ranFiles().length === 2 && (par.out.match(/^=== PASS /gm) || []).length === 2,
+    'code=' + par.code + ' ran=' + JSON.stringify(ranFiles()) + ' ' + brief(par.out, 6));
+  check('--jobs 2：墙钟明显快于串行和（2×' + PAR_SLEEP_MS + 'ms），即真的并发',
+    par.ms < 2000, 'wall=' + par.ms + 'ms (串行和约 ' + (2 * PAR_SLEEP_MS) + 'ms)');
+  check('--jobs 2：确实等到了慢文件（不是「快得可疑」的假绿）',
+    par.ms >= PAR_SLEEP_MS, 'wall=' + par.ms + 'ms');
+  check('--jobs 2：运行头写明并发度，且说明输出按块打印',
+    /jobs: 2/.test(par.out) && /printed as one block when it finishes/.test(par.out),
+    brief(par.out, 3));
+  check('DSH_TEST_JOBS 传给每个子进程（值就是本轮并发度）',
+    (par.out.match(/child sees DSH_TEST_JOBS=2/g) || []).length === 2,
+    brief(par.out, 8));
+  const serialPar = runRunner(['--dir', parDir, '--only', '01-sleep']);
+  check('--jobs 1 时子进程看到的是 1（串行路径也显式导出，不靠「未设置」）',
+    /child sees DSH_TEST_JOBS=1/.test(serialPar.out) && serialPar.code === 0,
+    brief(serialPar.out, 6));
+
+  // (e) A hang inside a concurrent batch is still ONLY that file's TIMEOUT,
+  //     and its siblings still PASS.
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const jobHang = runRunner(['--dir', jobsHangDir, '--jobs', '2', '--budget', '02-hang=600']);
+  check('--jobs 2 下 hang 仍然报 TIMEOUT（不是 FAIL），邻居不受影响',
+    verdict(jobHang.text, '02-hang.test.js') === 'TIMEOUT'
+      && verdict(jobHang.text, '01-pass.test.js') === 'PASS'
+      && verdict(jobHang.text, '03-pass.test.js') === 'PASS',
+    brief(jobHang.text, 12));
+  check('--jobs 2 下超时汇总仍然点名预算、且不算进 failing files',
+    /2 passed, 0 failed, 1 timed out/.test(jobHang.text)
+      && /timed out \(killed, NOT a test failure/.test(jobHang.text)
+      && /02-hang\.test\.js: ran \S+ before SIGTERM, budget 600ms from --budget/.test(jobHang.text)
+      && !/failing files:.*02-hang/.test(jobHang.text),
+    brief(jobHang.text, 8));
+  check('--jobs 2 下超时退出码非 0',
+    jobHang.code !== 0 && !jobHang.timedOut, 'code=' + jobHang.code);
+  check('--jobs 2 下每个文件的输出仍然是一整块（hang 之前打的字也在它自己块里）',
+    blockContiguous(jobHang.text, '01-pass.test.js')
+      && blockContiguous(jobHang.text, '02-hang.test.js')
+      && blockContiguous(jobHang.text, '03-pass.test.js')
+      && jobHang.text.indexOf('fixture 02-hang output: hanging') >= 0,
+    brief(jobHang.text, 14));
+
+  // (f) Mixed results under concurrency: same counts, same RESULT line, same
+  //     non-zero exit, and a summary in PLAN order rather than completion order.
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const parMixed = runRunner(['--dir', fixtures, '--jobs', '2', '--timeout', '2000']);
+  check('--jobs 2 下混合结果：计数 / RESULT / 退出码与串行一致',
+    /2 passed, 2 failed, 1 timed out/.test(parMixed.text)
+      && /RESULT: NOT GREEN — 2 failed, 1 timed out/.test(parMixed.out)
+      && parMixed.code !== 0 && !parMixed.timedOut,
+    'code=' + parMixed.code + ' ' + brief(parMixed.out, 6));
+  check('--jobs 2 下汇总表按计划顺序（不按完成顺序），每个文件恰好一行',
+    summaryOrder(parMixed.out).join(',')
+      === '01-pass.test.js,02-fail.test.js,03-crash.test.js,04-hang.test.js,05-pass.test.js',
+    'order=' + JSON.stringify(summaryOrder(parMixed.out)));
+  check('--jobs 2 下五个文件都执行了（并发没有丢文件）',
+    ranFiles().length === 5, 'ran=' + JSON.stringify(ranFiles()));
+
+  // (g) --only composes with --jobs (and is still a filter, not a no-op).
+  try { fs.unlinkSync(marker); } catch (e) { /* absent */ }
+  const onlyJobs = runRunner(['--dir', fixtures, '--only', 'pass', '--jobs', '2', '--timeout', '2000']);
+  check('--only 与 --jobs 组合：只跑匹配的两个文件，且都 PASS',
+    onlyJobs.code === 0
+      && ranFiles().slice().sort().join(',') === '01-pass,05-pass'
+      && /2 passed, 0 failed, 0 timed out/.test(onlyJobs.text),
+    'code=' + onlyJobs.code + ' ran=' + JSON.stringify(ranFiles()) + ' ' + brief(onlyJobs.text, 6));
+
+ console.log(failures ? `\nFAILED (${failures})` : '\nrunner-self tests passed (discovery, continuation past fail/crash/timeout, summary counts, --list, per-file budgets, --timeout precedence, slow tail, override validation + CI gate, budget self-report, table guards, --jobs concurrency + validation + block/summary order)');
   console.log('sandbox: ' + tmp);
   process.exit(failures ? 1 : 0);
 })();
