@@ -360,9 +360,16 @@ function reap() {
     const heldConsumedOnce = heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
       && (readJson(statusFile) || {}).nonce === 'held1';
     const heldSettled = await waitFor(() => (readJson(statusFile) || {}).phase === 'settled', 15000);
+    // Re-read AFTER the wait. `heldConsumedOnce` is a boolean frozen before a
+    // 15s window, and that window is exactly where a SECOND consumption would
+    // happen (a duplicate tick launching a second web) — asserting only the
+    // frozen copy would hide it. So the "exactly once" invariant is checked on
+    // both sides of the wait: once/ still-once/ settled all have to hold.
+    const heldStillOnce = starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
+      && (readJson(statusFile) || {}).nonce === 'held1';
     check('after the lock is released the same request is consumed exactly once',
-      heldConsumedOnce && heldSettled,
-      'consumedOnce=' + heldConsumedOnce + ' settled=' + heldSettled
+      heldConsumedOnce && heldStillOnce && heldSettled,
+      'consumedOnce=' + heldConsumedOnce + ' stillOnce=' + heldStillOnce + ' settled=' + heldSettled
       + ' starts=' + beforeHeld + '->' + starts()
       + ' status=' + JSON.stringify(readJson(statusFile)));
 
