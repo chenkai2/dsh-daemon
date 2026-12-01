@@ -89,13 +89,22 @@ for (const [name, body] of Object.entries({
 // --- slow-tail fixtures ------------------------------------------------------
 // Distinct durations with wide gaps: the slowest-N line must order them by
 // measured time, and must leave the fast ones out.
+//
+// The gaps are deliberately large (1200 / 400 / 50 ms, i.e. 3x and 8x) because
+// the durations are MEASURED, and under `--jobs 5` the neighbours are five real
+// test processes fighting for the CPU. With the old 500 / 250 / 60 ms set a
+// loaded box inverted the top two (`03-middle` overtaking `02-slowest`) and this
+// file went red for a reason that had nothing to do with the summary code.
+// Multiplicative jitter preserves order, so 3x is enough headroom; absolute
+// jitter is common to all four fixtures and cancels out. Total added wall clock
+// is ~0.85s.
 const slowDir = path.join(tmp, 'slow');
 fs.mkdirSync(slowDir, { recursive: true });
 for (const [name, body] of Object.entries({
   '01-instant.test.js': sleepFixture('01-instant', 0),
-  '02-slowest.test.js': sleepFixture('02-slowest', 500),
-  '03-middle.test.js': sleepFixture('03-middle', 250),
-  '04-fast.test.js': sleepFixture('04-fast', 60),
+  '02-slowest.test.js': sleepFixture('02-slowest', 1200),
+  '03-middle.test.js': sleepFixture('03-middle', 400),
+  '04-fast.test.js': sleepFixture('04-fast', 50),
 })) fs.writeFileSync(path.join(slowDir, name), body);
 
 // --- `--jobs` fixtures -------------------------------------------------------
@@ -309,8 +318,9 @@ function summaryOrder(runText) {
     /RESULT: OK — 3 passed/.test(cliWins.out), brief(cliWins.out, 4));
 
   // ===== 8. slow tail in the summary ====================================
-  // Durations are 500 / 250 / 60 / ~0 ms: the line must order by measured time
-  // and leave the fast files out.
+  // Durations are 1200 / 400 / 50 / ~0 ms (3x and 8x apart, see the fixture
+  // block above): the line must order by measured time and leave the fast files
+  // out. The assertion stays strict — the gaps, not the assertion, absorb load.
   const slowed = runRunner(['--dir', slowDir, '--slowest', '2']);
   // Parse into names, not "does this substring appear in whatever line we found":
   // on a missing line the old indexOf assertions were vacuously true.
