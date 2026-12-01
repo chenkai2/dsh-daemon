@@ -32,11 +32,25 @@
 //  * Children run in their own process group (POSIX) so a timeout kills the
 //    test's own daemons too. A test that leaves a `dsh web` behind would
 //    poison the next file.
+//  * `--jobs N` runs up to N files at a time — as N CHILD PROCESSES, never
+//    worker_threads and never two test files loaded into one process.
+//    `test/lib/pluginless-harness.js` points HOME / DSH_HOME / PATH /
+//    FAKE_WEB_MARKER at its sandbox through process.env, and it refuses a
+//    second createSandbox() in the same process for exactly that reason: two
+//    files sharing one process would share whichever fake web answered last.
+//    The process boundary is the isolation the suite already depends on, and it
+//    is also what makes a per-file timeout able to kill a test's own process
+//    group. So `--jobs N` is a bounded pool over the SAME spawns the serial
+//    runner makes: same argv, same budgets, same PASS/FAIL/TIMEOUT verdicts.
+//    Each file's stdout+stderr is buffered and printed as ONE block when that
+//    file finishes (completion order), so a `▶`/`===`/`[FAIL]` line never lands
+//    in the middle of another file's output. The summary stays in plan order.
 //
 // USAGE
 // =====
 //   node test/run-suite.js                 # full suite      (npm test)
 //   node test/run-suite.js --ci            # CI suite        (npm run test:ci)
+//   node test/run-suite.js --jobs 3        # up to 3 files in flight
 //   node test/run-suite.js --list          # print the plan, run nothing
 //   node test/run-suite.js --only web-auth # run files whose path matches
 //   node test/run-suite.js --timeout 600000
@@ -47,6 +61,9 @@
 // `--timeout` / `--budget` are local escape hatches and are refused (exit 2)
 // when CI or GITHUB_ACTIONS is set: the publish gate must use the declared
 // budgets, not a flag a commit can quietly widen.
+// `--jobs` is NOT such a hatch: it is allowed under CI, because that is where
+// it is used (the publish workflow). It cannot widen a budget or a verdict, and
+// the gate that chose the CI value is recorded in README.md / publish.yml.
 //
 // Exit code: 0 only when every planned file passed.
 
@@ -63,6 +80,11 @@ const KILL_GRACE_MS = 5000;
 // How many entries the final summary's slow tail lists. `--slowest <n>` changes
 // it, `--slowest 0` turns it off.
 const DEFAULT_SLOWEST = 3;
+// Upper bound for `--jobs`. Every file can spawn a watchdog, a fake `dsh web`
+// and HTTP probes; past 8 the box (and, in CI, a 2-core runner) spends its time
+// context-switching and the per-file durations inflate — which is what the
+// acceptance gate in README.md measures before a value is used in publish.yml.
+const MAX_JOBS = 8;
 
 // ---------------------------------------------------------------------------
 // Per-file timeout budgets. Keyed by file STEM (`pluginless-health-giveup-404`
@@ -116,15 +138,18 @@ const PER_FILE_TIMEOUT_MS = {
   'pluginless-health-401-not-pluginless': 5 * 60 * 1000,
 };
 
-// The child currently running, so Ctrl-C can take its process group down with
-// us instead of leaving a `dsh web` behind on a fixed port.
-let currentChild = null;
-function killCurrentGroup(signal) {
-  try {
-    if (!currentChild || !currentChild.pid) return;
-    if (process.platform !== 'win32') process.kill(-currentChild.pid, signal);
-    else currentChild.kill(signal);
-  } catch (e) { /* already gone */ }
+// Every child currently running (one under `--jobs 1`, up to N otherwise), so
+// Ctrl-C can take their process groups down with us instead of leaving a
+// `dsh web` behind on a fixed port.
+const runningChildren = new Set();
+function killAllGroups(signal) {
+  for (const child of runningChildren) {
+    try {
+      if (!child || !child.pid) continue;
+      if (process.platform !== 'win32') process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch (e) { /* already gone */ }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -183,11 +208,14 @@ function usage() {
   return [
     'usage: node test/run-suite.js [--ci] [--only <substr>] [--list]',
     '                             [--timeout <ms>] [--budget <stem>=<ms>]...',
-    '                             [--slowest <n>] [--dir <path>]',
+    '                             [--slowest <n>] [--dir <path>] [--jobs <n>]',
     '',
     '  --ci            run the CI plan (npm run test:ci): skips the long/stateful files',
     '  --only <substr> only files whose path contains <substr> (local iteration)',
     '  --list          print the resolved plan and exit without running anything',
+    '  --jobs <n>      run up to n files at a time (integer 1..' + MAX_JOBS + ', default 1;',
+    '                  each file is still its own child process, and its output is',
+    '                  printed as one block when it finishes)',
     '  --timeout <ms>  one timeout for EVERY file; overrides the per-file budgets below',
     '  --budget <s>=<ms>  one-off per-file budget (repeatable), e.g. --budget web-auth=60000',
     '  --slowest <n>   final summary lists the n slowest files (default ' + DEFAULT_SLOWEST + ', 0 = off)',
@@ -201,6 +229,9 @@ function usage() {
     'GITHUB_ACTIONS set) both are refused with exit 2. The publish gate always',
     'uses PER_FILE_TIMEOUT_MS; to move a budget, change that table (with a',
     'reason) and open a PR.',
+    '',
+    '--jobs IS allowed under CI (that is where it is used). It cannot change a',
+    'budget or a verdict, only how many files are in flight.',
   ].join('\n');
 }
 
@@ -209,6 +240,10 @@ function parseArgs(argv) {
     mode: 'full',
     only: null,
     list: false,
+    // How many files may be in flight. 1 = today's serial runner, which is what
+    // local runs get unless asked otherwise: the tests bind fixed ports and
+    // spawn real daemons, so concurrency is opt-in, not the default.
+    jobs: 1,
     // null means "no --timeout given": that is what lets the per-file table win
     // over the default. An explicit --timeout (even 15 min) overrides every
     // per-file budget, which is the documented escape hatch.
@@ -233,11 +268,28 @@ function parseArgs(argv) {
       }
       return ms;
     };
+    // Not Number(raw): `Number('')` is 0 and `Number(' 2 ')` is 2, and a value
+    // like `2.5` or `1e3` must be a loud exit 2 rather than a silent rounding.
+    // Digits only, then a range check.
+    const takeJobs = (name, raw) => {
+      const text = String(raw).trim();
+      if (!/^[0-9]+$/.test(text)) {
+        throw new Error(name + ' needs an integer between 1 and ' + MAX_JOBS
+          + ', got ' + JSON.stringify(raw));
+      }
+      const n = Number(text);
+      if (n < 1 || n > MAX_JOBS) {
+        throw new Error(name + ' needs an integer between 1 and ' + MAX_JOBS
+          + ', got ' + JSON.stringify(raw));
+      }
+      return n;
+    };
     if (arg === '--ci') opts.mode = 'ci';
     else if (arg === '--list') opts.list = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--only') opts.only = takeValue('--only');
     else if (arg === '--dir') opts.dir = path.resolve(takeValue('--dir'));
+    else if (arg === '--jobs') opts.jobs = takeJobs('--jobs', takeValue('--jobs'));
     else if (arg === '--timeout') opts.timeoutMs = takeMs('--timeout', takeValue('--timeout'));
     else if (arg === '--budget') {
       const raw = takeValue('--budget');
@@ -280,6 +332,9 @@ function validateBudgetTable() {
 // commit quietly widen every budget (--timeout is the bigger hammer, so gating
 // only --budget would be decoration). Precedent in this repo: prepublishOnly
 // refuses to publish outside GITHUB_ACTIONS.
+// `--jobs` is deliberately NOT in this list: it is used BY the publish gate, and
+// unlike a budget it cannot make a red run look green — a TIMEOUT is still a
+// TIMEOUT and a failing file still fails.
 function refuseOverridesInCi(opts) {
   const ci = process.env.CI || process.env.GITHUB_ACTIONS;
   if (!ci) return;
@@ -404,6 +459,8 @@ function printPlan(plan, opts) {
   const out = [];
   out.push('mode: ' + plan.mode.label + '  (' + plan.mode.npmScript + ')');
   out.push('dir:  ' + plan.dir);
+  out.push('jobs: ' + opts.jobs
+    + (opts.jobs > 1 ? '  (up to ' + opts.jobs + ' files in flight, one child process each)' : ''));
   if (opts.only) out.push('only: ' + JSON.stringify(opts.only));
   out.push('per-file timeout: ' + formatTimeoutPolicy(opts));
   out.push('');
@@ -476,9 +533,31 @@ function fmtDuration(ms) {
   return Math.floor(whole / 60) + 'm' + String(whole % 60).padStart(2, '0') + 's';
 }
 
-// Run one entry to completion (or timeout). Output is streamed as it arrives:
-// a silently buffered test is a test whose hang you cannot see.
-function runEntry(entry) {
+// Where a child's output goes. Serial (`--jobs 1`) streams: a silently buffered
+// test is a test whose hang you cannot see, and that is also the shape every
+// log of this suite has had. Under `--jobs N` several files write at once, so
+// each child's stdout+stderr goes into its own buffer and the caller prints
+// that buffer as ONE contiguous block when the file finishes — merging stderr
+// into the same buffer on purpose, because an interleaved warning from another
+// file is exactly the unreadable log this avoids.
+function makeSink(buffer) {
+  if (!buffer) {
+    return {
+      out: (chunk) => process.stdout.write(chunk),
+      err: (chunk) => process.stderr.write(chunk),
+      flush: () => {},
+    };
+  }
+  return {
+    out: (chunk) => { buffer.push(chunk); },
+    err: (chunk) => { buffer.push(chunk); },
+    flush: () => { for (const chunk of buffer) process.stdout.write(chunk); buffer.length = 0; },
+  };
+}
+
+// Run one entry to completion (or timeout). `sink` decides whether the output is
+// streamed (serial) or buffered and flushed by the caller (concurrent).
+function runEntry(entry, sink, jobs) {
   return new Promise((resolve) => {
     const timeoutMs = entry.timeoutMs;
     const started = Date.now();
@@ -488,13 +567,17 @@ function runEntry(entry) {
 
     const child = spawn(process.execPath, entry.argv, {
       cwd: ROOT,
-      env: process.env,
+      // DSH_TEST_JOBS is how a child learns it is running beside siblings: the
+      // pluginless harness scales its anchor wait from it (a missed anchor under
+      // load must not read like a real regression). Exported for serial runs too,
+      // so a test can never mistake "unset" for "concurrent".
+      env: Object.assign({}, process.env, { DSH_TEST_JOBS: String(jobs) }),
       stdio: ['ignore', 'pipe', 'pipe'],
       // Own process group on POSIX so `kill(-pid)` also reaps the watchdog /
       // `dsh web` processes a test may have spawned.
       detached: process.platform !== 'win32',
     });
-    currentChild = child;
+    runningChildren.add(child);
 
     const killGroup = (signal) => {
       try {
@@ -505,22 +588,22 @@ function runEntry(entry) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      process.stdout.write('\n--- TIMEOUT after ' + fmtDuration(timeoutMs) + ' (budget from '
+      sink.out('\n--- TIMEOUT after ' + fmtDuration(timeoutMs) + ' (budget from '
         + entry.timeoutSource + '): killing ' + entry.label + ' (process group) ---\n');
       killGroup('SIGTERM');
       hardKillTimer = setTimeout(() => {
-        process.stdout.write('--- still alive after ' + fmtDuration(KILL_GRACE_MS) + ': SIGKILL ---\n');
+        sink.out('--- still alive after ' + fmtDuration(KILL_GRACE_MS) + ': SIGKILL ---\n');
         killGroup('SIGKILL');
       }, KILL_GRACE_MS);
     }, timeoutMs);
 
-    child.stdout.on('data', (chunk) => process.stdout.write(chunk));
-    child.stderr.on('data', (chunk) => process.stderr.write(chunk));
+    child.stdout.on('data', (chunk) => sink.out(chunk));
+    child.stderr.on('data', (chunk) => sink.err(chunk));
 
     const finish = (result) => {
       if (finished) return;
       finished = true;
-      currentChild = null;
+      runningChildren.delete(child);
       clearTimeout(timer);
       if (hardKillTimer) clearTimeout(hardKillTimer);
       resolve(Object.assign({ ms: Date.now() - started, timedOut }, result));
@@ -681,7 +764,12 @@ async function main() {
 
   process.stdout.write('dsh-daemon suite: ' + plan.entries.length + ' file'
     + (plan.entries.length === 1 ? '' : 's') + ', mode ' + plan.mode.label
-    + ', node ' + process.version + ', per-file timeout ' + formatTimeoutPolicy(opts) + '\n');
+    + ', node ' + process.version + ', jobs: ' + opts.jobs
+    + ', per-file timeout ' + formatTimeoutPolicy(opts) + '\n');
+  if (opts.jobs > 1) {
+    process.stdout.write('concurrency: up to ' + opts.jobs + ' files in flight, one child process each;'
+      + " a file's stdout+stderr is printed as one block when it finishes (completion order)\n");
+  }
   if (plan.skipped.length) {
     process.stdout.write('skipped (' + plan.mode.label + '): '
       + plan.skipped.map((s) => path.basename(s.label)).join(', ')
@@ -689,12 +777,58 @@ async function main() {
   }
 
   const started = Date.now();
-  const results = [];
-  for (const entry of plan.entries) {
-    process.stdout.write('\n▶ ' + entry.label + '\n');
-    const r = await runEntry(entry);
+  // Results are stored by PLAN POSITION, so the summary table is always in plan
+  // order even though the output blocks appear in completion order.
+  const results = new Array(plan.entries.length);
+  const record = (index, entry, r) => {
     printResult(entry, r);
-    results.push(Object.assign({ entry }, r));
+    results[index] = Object.assign({ entry }, r);
+  };
+
+  if (opts.jobs === 1) {
+    // The serial path is byte-for-byte the pre-`--jobs` runner: stream output as
+    // it arrives, one `▶` line before each file.
+    for (let i = 0; i < plan.entries.length; i += 1) {
+      const entry = plan.entries[i];
+      process.stdout.write('\n▶ ' + entry.label + '\n');
+      const r = await runEntry(entry, makeSink(null), 1);
+      record(i, entry, r);
+    }
+  } else {
+    // One entry to a process. Reorder only the OUTPUT, never the isolation:
+    // each file is spawned exactly as the serial runner spawns it.
+    const order = plan.entries.map((entry, i) => ({ entry, i }));
+    // Special steps (test/harness.js) run ALONE, before the batch: they read the
+    // HOST's daemon state (launchd/systemd/cron), so running one beside five
+    // sandbox daemons would make its verdict depend on the neighbours. They are
+    // serial rather than dropped, because they are still part of the plan.
+    const special = order.filter((x) => x.entry.kind === 'special');
+    const batch = order.filter((x) => x.entry.kind !== 'special');
+    for (const { entry, i } of special) {
+      process.stdout.write('\n▶ ' + entry.label + '  (special step: runs alone, before the batch)\n');
+      const r = await runEntry(entry, makeSink(null), opts.jobs);
+      record(i, entry, r);
+    }
+    // A simple index-feeding pool: `next` is handed out synchronously, so two
+    // workers can never pick the same entry, and the pool never exceeds N.
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const slot = next;
+        next += 1;
+        if (slot >= batch.length) return;
+        const { entry, i } = batch[slot];
+        const buffer = [];
+        const sink = makeSink(buffer);
+        const r = await runEntry(entry, sink, opts.jobs);
+        // One contiguous block per file: its header, its own output, its verdict.
+        process.stdout.write('\n▶ ' + entry.label + '\n');
+        sink.flush();
+        record(i, entry, r);
+      }
+    };
+    const width = Math.min(opts.jobs, batch.length);
+    await Promise.all(Array.from({ length: width }, () => worker()));
   }
   const totalMs = Date.now() - started;
   printSummary(results, plan, totalMs, opts.slowest);
@@ -712,7 +846,7 @@ main().then((code) => {
 // Ctrl-C: take the running child's process group with us, otherwise a half-run
 // test keeps its ports busy for the next suite.
 process.on('SIGINT', () => {
-  killCurrentGroup('SIGKILL');
+  killAllGroups('SIGKILL');
   process.stdout.write('\nrun-suite: interrupted\n');
   process.exit(130);
 });
