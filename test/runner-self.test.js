@@ -352,15 +352,15 @@ function verdict(runText, name) {
     return path.join(dir, 'run-suite.js');
   }
   const zeroBudget = injectCopy('zero-budget',
-    (s) => s.replace("'pluginless-health': 25 * 60 * 1000,", "'pluginless-health': 0,"));
+    (s) => s.replace("'pluginless-health-giveup-404': 8 * 60 * 1000,", "'pluginless-health-giveup-404': 0,"));
   const zeroRun = zeroBudget ? runScript(zeroBudget, ['--list']) : null;
   check('预算表值非法（0）→ exit 2 并点名 key（0 会让文件立刻 TIMEOUT）',
     !!zeroRun && zeroRun.code === 2
-      && /PER_FILE_TIMEOUT_MS\["pluginless-health"\] must be a positive number of ms, got 0/.test(zeroRun.err),
+      && /PER_FILE_TIMEOUT_MS\["pluginless-health-giveup-404"\] must be a positive number of ms, got 0/.test(zeroRun.err),
     zeroRun ? 'code=' + zeroRun.code + ' ' + brief(zeroRun.err, 3) : 'transform matched nothing');
   const ghostBudget = injectCopy('ghost-budget',
-    (s) => s.replace("'pluginless-health': 25 * 60 * 1000,",
-      "'pluginless-health': 25 * 60 * 1000,\n  'ghost-file': 90000,"));
+    (s) => s.replace("'pluginless-health-giveup-404': 8 * 60 * 1000,",
+      "'pluginless-health-giveup-404': 8 * 60 * 1000,\n  'ghost-file': 90000,"));
   const ghostRun = ghostBudget ? runScript(ghostBudget, ['--list']) : null;
   check('预算表指向不存在的文件 → 警告（stale warn 本身也被钉住）',
     !!ghostRun && ghostRun.code === 0 && /per-file budget "ghost-file" matches no test file/.test(ghostRun.err),

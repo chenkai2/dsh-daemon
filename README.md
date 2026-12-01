@@ -419,6 +419,12 @@ node test/config-persistence.test.js            # config.json 优先级 / 升级
 node test/stop-marker.test.js                   # stop 标记跨 reinstall 保留，start/uninstall 才清
 node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + 空格路径 + PATH 提示
 node test/restart-entry.test.js                 # #11：重启路由（202/403/409、无 spawn）+ 控制页 + client 闭包工厂
+# pluginless-health：5 个观察窗口，一个窗口一个文件（标签 → 场景；共享夹具在 test/lib/pluginless-harness.js）
+node test/pluginless-health-giveup-404.test.js         # G+K+L：/health 404 且核心活着 ⇒ 放弃重启（写状态文件、两处判词一致、判词给实时 PID、新 watchdog 不再拉起）
+node test/pluginless-health-503-restarts.test.js       # H：/health 503 是真故障 ⇒ 照旧重启（同一窗口 ≥2 次），不算 pluginless
+node test/pluginless-health-dead-core.test.js          # I：端口被非 dsh 进程占着（manifest 404 + / 404）⇒ 必须仍然重启，绝不能判成 pluginless
+node test/pluginless-health-404-not-pluginless.test.js # J：manifest 404 但 / 答 401 ⇒ 刻意接受的宽判据，只启动 1 次并写状态文件
+node test/pluginless-health-401-not-pluginless.test.js # M：/health 401（auth fence）⇒ 放弃重启，状态记 code=401，两处判词一致
 ```
 
 测试驱动运行真实插件代码（真实 bash/fs），并真实调用工具。
@@ -446,26 +452,33 @@ node test/run-suite.js --slowest 5            # 汇总多列几个最慢文件�
 `TIMEOUT`，**失败也继续**，最后给一张（文件、耗时、结果）汇总表，任意一条不过就以非 0 退出。
 超时按**进程组** kill，测试自己拉起的 watchdog / `dsh web` 不会被留在机器上。
 
-**超时预算按文件给，不是一个全局 15 分钟。** 套件里有一个文件天然最慢（2026-11-30 实测，
-`npm run test:ci` 计划）：
+**超时预算按文件给，不是一个全局 15 分钟。** 套件里最慢的是 `pluginless-health` 的五个
+观察窗口（2026-12-01 实测，一次一个文件；它们原先是一个 5m57s 的单文件，按窗口拆开后总时长
+不变，但超时能点名是**哪个窗口**卡住了）：
 
 ```
-test/pluginless-health.test.js    5m57s    ← 一个文件顶 6 个
-test/web-auth-refresh.test.js     1m07s
-test/restart-request.test.js        47s    （机器忙时到 1m24s）
-其余 18 个文件                     < 3s
+test/pluginless-health-giveup-404.test.js          1m58s   ← G + K + L（K/L 各有一次 15s 重启间隔等待）
+test/pluginless-health-503-restarts.test.js        1m02s
+test/pluginless-health-dead-core.test.js           1m02s
+test/pluginless-health-404-not-pluginless.test.js  1m02s
+test/pluginless-health-401-not-pluginless.test.js  1m02s
+test/web-auth-refresh.test.js                      1m07s
+test/restart-request.test.js                         47s    （机器忙时到 1m24s）
+其余 19 个文件                                      < 3s
 ```
 
-一个全局上限两个方向都不对：定得紧，机器上同时跑几套测试时 `pluginless-health` 会撞线，
-而 TIMEOUT 看上去和"测试挂了"一样；定得松（给它 25 分钟），真卡住的 3 秒小文件也要 25 分钟
+一个全局上限两个方向都不对：定得紧，机器上同时跑几套测试时这些窗口会撞线，
+而 TIMEOUT 看上去和"测试挂了"一样；定得松（给它们 25 分钟），真卡住的 3 秒小文件也要 25 分钟
 才有人管。所以 runner 顶部有一张 `PER_FILE_TIMEOUT_MS` 表，**只**给确实慢的文件单独预算
-（每条必须带一行原因），其余文件继续吃 15 分钟默认值（`DEFAULT_TIMEOUT_MS`）。
+（每条必须带一行原因），其余文件继续吃 15 分钟默认值（`DEFAULT_TIMEOUT_MS`）。每个窗口都有
+一分钟的固定观察期（`OBSERVE_MS`），所以它们的下限就是 1 分钟左右；预算取实测的 ~4 倍，
+与旧的单条 `pluginless-health` 预算（5m57s → 25 分钟）是同一个比例。
 
 优先级（从高到低）：
 
 1. 命令行 `--timeout`：覆盖**一切**，是"这台机器今天就是慢"的本地总闸；
 2. `--budget <文件名去扩展名>=<ms>`：一次性给某个文件改预算，可以写多次；
-3. `PER_FILE_TIMEOUT_MS` 表（当前只有 `pluginless-health`：25 分钟，约实测 4 倍）;
+3. `PER_FILE_TIMEOUT_MS` 表（当前是 `pluginless-health-*` 五个窗口：`giveup-404` 8 分钟，其余四个各 5 分钟，都约实测 4 倍）;
 4. 默认 15 分钟。
 
 这两个逃生门**只在本地有效**：`CI` / `GITHUB_ACTIONS` 被设置时 `--timeout` 与 `--budget`
@@ -476,7 +489,7 @@ test/restart-request.test.js        47s    （机器忙时到 1m24s）
 因为"打印了预算但没生效"比直接报错更难查。
 
 **`TIMEOUT` 不是 `FAIL`。** 单文件 banner 会写成
-`=== TIMEOUT  test/pluginless-health.test.js  [25m03s]   # killed at its 25m00s budget (per-file)`；
+`=== TIMEOUT  test/pluginless-health-giveup-404.test.js  [08m03s]   # killed at its 8m00s budget (per-file)`；
 汇总表 `result` 列的取值就是 `TIMEOUT`（与 `FAIL` 并列但不同），表下再单独一段写「这个文件
 跑了多久、踩的是哪条预算」，**不会**混进 `failing files`（那一段只列真正的 FAIL），退出码
 仍然非 0。计数行下面还有一行整轮 verdict（`RESULT: OK — 21 passed` /
@@ -830,7 +843,9 @@ watchdog 按「web 挂了」的剧本走：5 分钟启动宽限到期 → 累计
   两处判词一律显示实时 PID，避免给你一个已经死掉、甚至可能被内核复用的 PID。换端口、或现象码变化
   （例如 404 变成 401）时该文件会被重写，`since` 仍保留首次放弃的时刻。
 
-**回归测试** `test/pluginless-health.test.js`：假 web 分别提供
+**回归测试** `test/pluginless-health-*.test.js`（原先是一个 5m57s 的单文件，现按 5 个观察窗口拆成
+5 个文件；标签 → 文件 → 场景的映射见上面「### 本地测试」的注释块，共享夹具在
+`test/lib/pluginless-harness.js`，每个文件自带临时 HOME 与端口）：假 web 分别提供
 `manifest 200 + /health 404`（插件缺席 ⇒ 只启动 1 次、写状态文件、两处判词行一致、弹窗 ≤1）、
 `manifest 200 + /health 401`（路由被 auth fence 拦住 ⇒ 同样只启动 1 次、状态记 `code=401`、两处判词一致）、
 `manifest 200 + /health 503`（真故障 ⇒ 照旧重启 ≥2 次）、

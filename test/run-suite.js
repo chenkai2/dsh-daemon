@@ -19,12 +19,13 @@
 //  * Serial by default. The tests bind TCP ports and several spawn a real
 //    watchdog / `dsh web`; parallelising them by default would trade one flaky
 //    class for another. Timeouts apply per file, not per run.
-//  * Per-file timeout BUDGETS, not one global cap. The suite has one file that
-//    legitimately dominates (`pluginless-health`, ~6 min against every other
-//    file's < 3 s), so a single cap has to be either too tight for that file on
-//    a loaded box or too loose to report a hung trivial file quickly. The table
-//    below gives that one file headroom; everything else keeps the 15 min
-//    default. Precedence is documented on resolveTimeout().
+//  * Per-file timeout BUDGETS, not one global cap. The slow files are the five
+//    `pluginless-health-*` windows (~1-2 min each against every other file's
+//    < 3 s) — they were ONE 6-minute file until the windows were split apart,
+//    so a single cap has to be either too tight for them on a loaded box or too
+//    loose to report a hung trivial file quickly. The table below gives those
+//    files headroom; everything else keeps the 15 min default. Precedence is
+//    documented on resolveTimeout().
 //  * File discovery, not a list: `test/*.test.js`, sorted. Adding a test file
 //    needs no edit here and no edit to package.json. The only per-mode tables
 //    are the skip sets below, each with the reason it exists.
@@ -64,28 +65,55 @@ const KILL_GRACE_MS = 5000;
 const DEFAULT_SLOWEST = 3;
 
 // ---------------------------------------------------------------------------
-// Per-file timeout budgets. Keyed by file STEM (`pluginless-health` matches
-// `test/pluginless-health.test.js`, and a `--dir` fixture's basename), so a
-// budget cannot silently stop matching after a rename of the directory.
+// Per-file timeout budgets. Keyed by file STEM (`pluginless-health-giveup-404`
+// matches `test/pluginless-health-giveup-404.test.js`, and a `--dir` fixture's
+// basename), so a budget cannot silently stop matching after a rename of the
+// directory.
 //
-// This table replaces the global cap FOR ONE FILE ONLY. Every entry carries the
-// reason it exists: this is the only place that answers "why does this file get
-// 25 minutes?" when someone reads it at 2am.
+// This table replaces the global cap for the slow files only. Every entry
+// carries the reason it exists: this is the only place that answers "why does
+// this file get 8 minutes?" when someone reads it at 2am.
 //
-// Measured on an idle machine (mode `ci`, 2026-11-30):
-//   pluginless-health  5m57s   <- next slowest file: web-auth-refresh 1m07s
-//   web-auth-refresh   1m07s
-//   restart-request      47s   (up to 1m24s when other suites share the box)
-//   all other files     < 3s
+// WHY FIVE ENTRIES INSTEAD OF ONE
+// ===============================
+// `pluginless-health` used to be a single 5m57s file holding five independent
+// observation windows (G/H/I/J/M) plus two follow-ups on the give-up state
+// (K/L). Splitting it into one file per window is what makes it possible to run
+// them concurrently later; until that lands they still run serially, so the
+// SUITE total is unchanged while each window now names itself on a TIMEOUT
+// instead of one banner for all of them. The give-up file is the slowest
+// because it also owns K (a real `--restart` plus its 15s restart-gap wait) and
+// L (a boot against the recorded give-up state plus another 15s gap wait).
+//
+// Measured on an idle machine (mode `ci`, 2026-12-01, one file at a time):
+//   pluginless-health-giveup-404         1m58s   (G + K + L)
+//   pluginless-health-503-restarts       1m02s   (H)
+//   pluginless-health-dead-core          1m02s   (I)
+//   pluginless-health-404-not-pluginless 1m02s   (J)
+//   pluginless-health-401-not-pluginless 1m02s   (M)
+//   web-auth-refresh                     1m07s
+//   restart-request                        47s   (up to 1m24s when the box is loaded)
+//   all other files                      < 3s
+//
+// Every window holds one minute of deliberate observation (OBSERVE_MS) before
+// it is allowed to conclude "it stopped restarting", so the floor is ~1m no
+// matter how fast the box is; a budget is ~4x the measured time, which is the
+// same ratio the old single entry used (5m57s -> 25m).
 // ---------------------------------------------------------------------------
 const PER_FILE_TIMEOUT_MS = {
-  // Boots a real `dsh web` plus the generated watchdog with NO plugins installed
-  // and waits out the plugin-less boot path before asserting the health route.
-  // ~6 min on an idle machine: it is 6 files' worth of the suite on its own, and
-  // concurrent suites on the same box push it toward the 15 min default. 25 min
-  // is ~4x the measured time — enough headroom that a TIMEOUT here means "hung",
-  // not "the machine was busy".
-  'pluginless-health': 25 * 60 * 1000,
+  // G (a /health 404 with a live core must stop restarting) plus K/L, the two
+  // follow-ups that start from G's end state: K does a real `--restart` (and
+  // waits out MIN_RESTART_GAP_MS first) and L boots a fresh watchdog against the
+  // recorded give-up state. ~1m58s, i.e. roughly twice the other four windows.
+  'pluginless-health-giveup-404': 8 * 60 * 1000,
+  // H: a real fault keeps the restart policy (>= 2 starts in one window).
+  'pluginless-health-503-restarts': 5 * 60 * 1000,
+  // I: a non-dsh listener holds the port, so it must still be restarted.
+  'pluginless-health-dead-core': 5 * 60 * 1000,
+  // J: the deliberately accepted-wide rule (manifest 404 + / 401 => give up).
+  'pluginless-health-404-not-pluginless': 5 * 60 * 1000,
+  // M: /health 401 (auth fence) reaches the same give-up verdict as a 404.
+  'pluginless-health-401-not-pluginless': 5 * 60 * 1000,
 };
 
 // The child currently running, so Ctrl-C can take its process group down with
