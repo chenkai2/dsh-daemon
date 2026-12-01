@@ -30,7 +30,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const {
-  ANCHOR_WAIT_MS, GIVE_UP_LINE_MATCH, PLUGIN_NOT_ACTIVE, VERDICT_ALIVE_404, brief, captureEvidence,
+  ANCHOR_WAIT_MS, GIVE_UP_LINE_MATCH, PLUGIN_NOT_ACTIVE, VERDICT_ALIVE_404, anchorSuffix, brief, captureEvidence,
   createChecker, createSandbox, establishPluginless, runWindow, verdictLines,
   verdictPidFrom, waitFor,
 } = require('./lib/pluginless-harness');
@@ -73,7 +73,7 @@ const check = t.check;
     check('G1 exactly ONE generation: start events === 1 (a 404 must never restart)',
       g.anchored && g.starts === 1,
       'anchored=' + g.anchored + ' starts=' + g.starts + ' startsAtAnchor=' + g.startsAtAnchor
-      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)));
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)) + anchorSuffix(g.anchored));
 
     const giveUpLine = g.delta.split('\n').find((l) => l.indexOf('/health is 404') >= 0) || '';
     check('G2 the give-up line says `/health is 404` + `dsh web is alive` + `not restarting` + `dsh_daemon_reinstall`',
@@ -91,7 +91,8 @@ const check = t.check;
     // record, no new web may be started for the rest of the window.
     check('G1b after the give-up line no further dsh web was started (the loop is broken)',
       g.anchored && sb.starts().length === g.startsAtAnchor,
-      'startsAtAnchor=' + g.startsAtAnchor + ' now=' + sb.starts().length + ' tail=' + brief(g.delta, 6));
+      'startsAtAnchor=' + g.startsAtAnchor + ' now=' + sb.starts().length + ' tail=' + brief(g.delta, 6)
+      + anchorSuffix(g.anchored));
 
     const gCliStatus = await sb.runCli(['--status'], 60000);
     const gPluginStatus = String(await boot.statusTool.execute({}, {}));
@@ -121,7 +122,8 @@ const check = t.check;
     // generation => exactly one tab.
     check('G5 at most ONE browser tab for the whole window (no per-generation tab)',
       g.anchored && g.opens >= 1 && g.opens <= 1,
-      'opens=' + g.opens + ' (expected exactly 1: the only generation) lines=' + JSON.stringify(sb.opens().slice(-4)));
+      'opens=' + g.opens + ' (expected exactly 1: the only generation)'
+      + ' lines=' + JSON.stringify(sb.opens().slice(-4)) + anchorSuffix(g.anchored));
 
     // ===== K: the give-up verdict must describe the RUNNING dsh web =========
     // The give-up state is a fact about the PLUGIN being absent, not about one
@@ -135,7 +137,7 @@ const check = t.check;
       setupK.anchored && !!setupK.state && verdictPidBefore > 0 && verdictPidBefore === oldPid,
       'anchored=' + setupK.anchored + ' state=' + JSON.stringify(setupK.state)
       + ' verdictPid=' + verdictPidBefore + ' webPid=' + oldPid
-      + ' verdicts=' + JSON.stringify(verdictLines(cliBefore.out)));
+      + ' verdicts=' + JSON.stringify(verdictLines(cliBefore.out)) + anchorSuffix(setupK.anchored));
 
     // The one-shot CLI must be the only launcher, and the previous generation
     // has to be older than MIN_RESTART_GAP_MS (15s) or doLaunch() silently
@@ -190,7 +192,8 @@ const check = t.check;
     const setupL = await establishPluginless(sb);
     check('L precondition: give-up state recorded while dsh web keeps answering core assets',
       setupL.anchored && !!setupL.state && fs.existsSync(sb.pluginlessState),
-      'anchored=' + setupL.anchored + ' state=' + JSON.stringify(setupL.state));
+      'anchored=' + setupL.anchored + ' state=' + JSON.stringify(setupL.state)
+      + anchorSuffix(setupL.anchored));
     // "Boot": stop the current supervisor, leave the web running, start a brand
     // new watchdog process against the same on-disk state.
     await sb.reapResident();
@@ -220,15 +223,15 @@ const check = t.check;
     // from a later tick, not from the line itself.
     await waitFor(() => Date.now() - tBoot >= 15000, 20000);
     check('L1 the restarted watchdog says why it is not launching (positive anchor)',
-      anchored, 'tail=' + brief(sb.logText().slice(logAt), 8));
+      anchored, 'tail=' + brief(sb.logText().slice(logAt), 8) + anchorSuffix(anchored));
     check('L2 no new generation: no `start` event after the watchdog restart',
       anchored && sb.starts().length === startsBefore,
       'anchored=' + anchored + ' starts=' + startsBefore + '->' + sb.starts().length
-      + ' events=' + JSON.stringify(sb.webEvents().slice(-4)));
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-4)) + anchorSuffix(anchored));
     check('L3 no residual browser tab: open count unchanged',
       anchored && sb.opens().length === opensBefore,
       'anchored=' + anchored + ' opens=' + opensBefore + '->' + sb.opens().length
-      + ' lines=' + JSON.stringify(sb.opens().slice(-3)));
+      + ' lines=' + JSON.stringify(sb.opens().slice(-3)) + anchorSuffix(anchored));
     check('L4 the running dsh web was left alone (same PID)',
       anchored && sb.pidFromFile('.dsh-web.pid') === webPid,
       'webPid=' + webPid + ' now=' + sb.pidFromFile('.dsh-web.pid'));

@@ -14,7 +14,7 @@
 'use strict';
 const fs = require('node:fs');
 const {
-  GIVE_UP_LINE_MATCH_401, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
+  GIVE_UP_LINE_MATCH_401, anchorSuffix, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
 } = require('./lib/pluginless-harness');
 
 const sb = createSandbox();
@@ -37,7 +37,8 @@ const check = t.check;
 
     check('M1 the 401 verdict fired (give-up line anchored)',
       m.anchored,
-      'anchored=' + m.anchored + ' starts=' + m.starts + ' events=' + JSON.stringify(sb.webEvents().slice(-5)));
+      'anchored=' + m.anchored + ' starts=' + m.starts
+      + ' events=' + JSON.stringify(sb.webEvents().slice(-5)) + anchorSuffix(m.anchored));
 
     const giveUpLine = m.delta.split('\n').find((l) => l.indexOf('/health is 401') >= 0) || '';
     check('M2 the line says `/health is 401` + `dsh web is alive` + the fence hint + `not restarting`',

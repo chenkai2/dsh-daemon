@@ -343,10 +343,35 @@ function reap() {
       'request=' + fs.existsSync(requestFile) + ' starts=' + beforeHeld + '->' + starts());
     fs.unlinkSync(lockFile);
     const heldDone = await waitFor(() => /\[restart\] done: healthy .*nonce=held1/.test(logText()), 20000);
+    // The CORE invariant — consumed exactly once, by THIS nonce, request file
+    // gone — is asserted the moment the done line lands, and stays a synchronous
+    // assertion on purpose: a second consumption is a real bug and must not be
+    // waited away.
+    //
+    // The PHASE is a different question and must NOT be asserted here. In the
+    // watchdog, `logRestartResult()` writes `[restart] done: healthy` and the
+    // record's `healthy`, and only LATER does `printWebSeedResult()` ->
+    // `markRestartSettled()` write `settled` (after awaiting the auth token,
+    // bounded by AUTH_WAIT_MS). Asserting `phase === 'settled'` synchronously
+    // here was a race against the design: it passed only because the fake web
+    // answers the token line instantly, and it went red under
+    // `test/run-suite.js --jobs` where that window widens. So the phase gets a
+    // bounded wait, and the failure prints the record that was actually seen.
+    const heldConsumedOnce = heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
+      && (readJson(statusFile) || {}).nonce === 'held1';
+    const heldSettled = await waitFor(() => (readJson(statusFile) || {}).phase === 'settled', 15000);
+    // Re-read AFTER the wait. `heldConsumedOnce` is a boolean frozen before a
+    // 15s window, and that window is exactly where a SECOND consumption would
+    // happen (a duplicate tick launching a second web) — asserting only the
+    // frozen copy would hide it. So the "exactly once" invariant is checked on
+    // both sides of the wait: once/ still-once/ settled all have to hold.
+    const heldStillOnce = starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
+      && (readJson(statusFile) || {}).nonce === 'held1';
     check('after the lock is released the same request is consumed exactly once',
-      heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
-      && (readJson(statusFile) || {}).nonce === 'held1' && (readJson(statusFile) || {}).phase === 'settled',
-      'starts=' + beforeHeld + '->' + starts() + ' status=' + JSON.stringify(readJson(statusFile)));
+      heldConsumedOnce && heldStillOnce && heldSettled,
+      'consumedOnce=' + heldConsumedOnce + ' stillOnce=' + heldStillOnce + ' settled=' + heldSettled
+      + ' starts=' + beforeHeld + '->' + starts()
+      + ' status=' + JSON.stringify(readJson(statusFile)));
 
     // ---- `settled`: /health 200 is NOT "the GUI is usable" ----------------
     // Measured on the live machine: +3.05s to "launched dsh web", +20.3s to

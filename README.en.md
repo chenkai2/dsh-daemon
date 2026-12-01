@@ -555,12 +555,64 @@ ends with a (file, duration, result) summary that exits non-zero if anything
 failed. A timeout kills the whole process **group**, so a watchdog / `dsh web`
 the test spawned is not left behind.
 
+### Running tests in parallel: `--jobs N`
+
+`npm run test:ci` is serial by default (`--jobs 1`). With `--jobs N` up to N files run at once,
+**one child process per file**:
+
+```bash
+npm run test:ci -- --jobs 3
+node test/run-suite.js --jobs 3 --only pluginless-health-   # one family only
+```
+
+- **Child processes only**: the sandbox (`HOME` / `DSH_HOME` / `PATH` / `FAKE_WEB_MARKER`) is wired
+  through `process.env`, and `createSandbox()` in `test/lib/pluginless-harness.js` guards against a
+  second sandbox per process. Do **not** switch to `worker_threads` or in-process multi-file loading:
+  the environment would be overwritten and the `starts()` / `opens()` counters would cross-contaminate.
+- No interleaving: each child's stdout/stderr is buffered and printed as one block when the file
+  finishes, so `=== PASS/FAIL/TIMEOUT` banners and `[FAIL]` lines stay contiguous. The summary,
+  `RESULT:` and `slowest N` are identical to a serial run.
+- **Anchor waits scale with concurrency**: `ANCHOR_WAIT_MS` (45s) is multiplied by `min(jobs, 3)`
+  (cap 135s) when `--jobs > 1`, and the failure text says it was scaled — otherwise a missed anchor
+  on a loaded box would masquerade as a normal assertion failure.
+- `--timeout` / `--budget` are still refused under `CI`/`GITHUB_ACTIONS` (they would weaken the
+  publish gate); `--jobs` is allowed — CI is exactly where it is used.
+
+**Acceptance gate (measured 2026-12-02)**
+
+Pass criteria (the **definition** agreed with the user): (1) every run green, no TIMEOUT;
+(2) **critical-path files** (single file >= 10s, i.e. the ones that determine wall time) <= **1.20x**
+their serial duration; (3) pick the largest passing N.
+Inflation on short files (1-2s baseline) is **not** part of the verdict: it is process-start jitter,
+costs <= 2s in absolute terms and is never on the critical path. **The all-files worst case is
+published too**, so the numbers are not cherry-picked.
+
+Local (8 vCPU macOS, load ~9, serial baseline 9m31s):
+
+| Level | Runs | All green | Median wall | Critical-path max | All-files worst |
+|---|---|---|---|---|---|
+| `--jobs 2` | 5 | 5 | 5m16s | 1.01x | 1.18x (`home-env-preference` **1s->1s**) |
+| **`--jobs 3`** | **10** | **10** | **3m41s** | **1.05x** | **2.00x** (`restart-entry` **2s->4s**) |
+| `--jobs 5` | 3 | 2 | 2m32s | 1.10x | -- (fixture ordering; fixed, not re-measured) |
+
+Real CI (`ubuntu-latest`, 2 vCPU, `workflow_dispatch -f dry_run=true`):
+
+```
+26 passed, 0 failed, 0 timed out  (total 3m26s)
+slowest 3: pluginless-health-giveup-404 1m56s, restart-request 1m23s, pluginless-health-401-not-pluginless 1m01s
+```
+
+So the 2-vCPU runner shows no inflation either (it is even faster than the local box); `publish.yml`
+uses `--jobs 3`. If CI later shows a critical-path file > 1.20x or approaching the timeout, drop to
+`--jobs 2` (5m16s, still 1.8x), then back to serial.
+
 **Timeouts are per-file budgets, not one global 15-minute cap.** The slowest
 files are the five `pluginless-health` observation windows (measured 2026-12-01,
 one file at a time; they used to be ONE 5m57s file, so splitting them by window
 leaves the total unchanged while a TIMEOUT now names **which window** hung):
 
 ```
+
 test/pluginless-health-giveup-404.test.js          1m58s   <- G + K + L (K and L each wait out the 15s restart gap)
 test/pluginless-health-503-restarts.test.js        1m02s
 test/pluginless-health-dead-core.test.js           1m02s

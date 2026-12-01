@@ -26,9 +26,10 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     # The suite is budgeted per file (test/run-suite.js), so "everything is slow"
-    # can add up: 21 files × their own budget is hours. GH's default is 360 min;
-    # a green run is ~9 min, and a run past 30 min is stuck, not slow.
-    timeout-minutes: 30
+    # can add up: 26 steps × their own budget is hours. GH's default is 360 min;
+    # with --jobs 3 a green run is ~4 min (serial was ~9.5), and a run past
+    # 20 min is stuck at a per-file budget, not slow.
+    timeout-minutes: 20
     environment: npm-publish  # 与 npm 侧 Trusted Publisher 里填的 environment 一致
     steps:
       - uses: actions/checkout@v4        # 建议后续钉到 commit SHA
@@ -71,7 +72,11 @@ jobs:
       - name: 测试
         # 只跑不依赖本机状态的用例：test/harness.js 会读本机 daemon 状态、
         # test/registration-drift.test.js 会 spawn 进程，都不适合 CI。
-        run: npm run test:ci
+        # --jobs 3：已按门禁验收（2026-12-02，N=3 连跑 10 次全绿，墙钟 3m41s vs 串行
+        # 9m31s = 2.58x，最慢单文件膨胀 1.05x ≤ 1.20x 门槛；N=5 在 2/3 次后出现
+        # runner-self 夹具反序，未采用）。若 CI runner 上出现单文件耗时明显膨胀或
+        # 逼近超时，先降到 --jobs 2，再不行回串行——不要为此放宽任何测试断言。
+        run: npm run test:ci -- --jobs 3
 
       - name: 发布（scoped 包，access public）
         run: |

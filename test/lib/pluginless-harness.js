@@ -67,7 +67,32 @@ const ROOT = path.join(__dirname, '..', '..');
 const OBSERVE_MS = 60000;
 // A binding anchor (the give-up line, or the 2nd start) lands in <=20s, so this
 // only ever times out on a build that behaves in neither direction.
-const ANCHOR_WAIT_MS = 45000;
+//
+// SCALING UNDER `--jobs` (test/run-suite.js). The anchor is a wall-clock wait
+// for another process to write a log line — a real boot, a real restart tick.
+// On an idle box that is <=20s. With several files in flight on one machine the
+// same boot competes for CPU, and an anchor that was merely LATE then surfaces
+// as `anchored=false`, i.e. a normal FAIL that reads exactly like a real
+// regression. That is the one failure mode a suite must not manufacture, so the
+// budget is scaled by the concurrency the runner exported to us:
+//
+//     factor = min(jobs, 3)      ANCHOR_WAIT_MS = 45000 * factor
+//     jobs=1 -> 45s (unchanged)   jobs=2 -> 90s   jobs>=3 -> 135s
+//
+// Capped at x3 on purpose: this buys tolerance for a slow boot, it does not buy
+// tolerance for a build that never boots. A build that behaves in NEITHER
+// direction (the real bug this anchors) still fails, one minute later.
+// `DSH_TEST_JOBS` is exported by the runner to every child, serial included, so
+// `jobs=1` is a value, not an absence: serial behaviour stays byte-identical and
+// a stale environment cannot smuggle a scaled wait into a plain run.
+const JOBS = (() => {
+  const n = Number(process.env.DSH_TEST_JOBS);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(8, Math.max(1, Math.floor(n)));
+})();
+const ANCHOR_SCALE = JOBS > 1 ? Math.min(JOBS, 3) : 1;
+const ANCHOR_WAIT_BASE_MS = 45000;
+const ANCHOR_WAIT_MS = ANCHOR_WAIT_BASE_MS * ANCHOR_SCALE;
 // Preferred port (test/lib/port.js): 3094 when it is free, an ephemeral port when
 // this machine already has something there (a leftover run, another suite).
 // Hard-coding it made concurrent runs collide with EADDRINUSE. pickPort claims
@@ -101,6 +126,15 @@ async function waitFor(fn, ms) {
 // Last few non-empty lines, for failure messages.
 function brief(s, n = 6) {
   return String(s || '').trim().split('\n').filter(Boolean).slice(-n).join(' | ');
+}
+// A failed anchor under `--jobs` must SAY that its wait was scaled: otherwise a
+// late boot on a loaded machine reads exactly like a real regression ("it never
+// anchored"). Empty string when the wait was not scaled, so a serial failure's
+// text is byte-identical to before this existed.
+function anchorSuffix(anchored) {
+  if (anchored || ANCHOR_SCALE === 1) return '';
+  return '  anchor wait exceeded (' + Math.round(ANCHOR_WAIT_MS / 1000) + 's, scaled ×'
+    + ANCHOR_SCALE + ' for jobs=' + JOBS + ')';
 }
 // The `Web server:` verdict lines of a status output. Both the "no `still
 // starting`" and the "says the pluginless verdict" assertions have to look at
@@ -575,10 +609,13 @@ async function establishPluginless(sb) {
 // of this module and stays private.
 module.exports = {
   ANCHOR_WAIT_MS,
+  ANCHOR_SCALE,
+  ANCHOR_WAIT_BASE_MS,
   PLUGIN_NOT_ACTIVE,
   VERDICT_ALIVE_404,
   GIVE_UP_LINE_MATCH,
   GIVE_UP_LINE_MATCH_401,
+  anchorSuffix,
   brief,
   captureEvidence,
   createChecker,
