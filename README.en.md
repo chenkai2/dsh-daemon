@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.37 | **0.1.x and 0.2.x** | Two follow-ups: ① **the restart status never regresses** — every write re-reads and merges under a short cross-process lock, the phase is monotonic (`requested < consumed < healthy < settled`, terminal states absorbing), and `recordSpawnResult` sends a phase-less patch ⇒ no more "the restart succeeded but the page waited 8 minutes and reported a timeout"; deployments without `node:fs` write the spawn diagnostic to the sidecar `.daemon-restart.spawn` (never touching the status file); a lock is only released after comparing `<ms>:<pid>:<rand>`, so a stalled holder never deletes someone else's lock; if the status cannot be written the route answers `503` instead of a fake `202`, and `409` now carries `superseded` so "outcome unknown" degrades to a reload instead of a dead end. ② **Per-file timeout budgets** for the suite: `pluginless-health` gets 25 minutes, everything else 15; `TIMEOUT` is no longer lumped with `FAIL` nor listed under `failing files`, and the summary prints a `RESULT:` verdict plus `slowest N`; `--timeout`/`--budget` are refused under CI and a typo now exits 2 instead of silently doing nothing |
 | 0.1.36 | **0.1.x and 0.2.x** | Fixes all five macOS-hardening items of issue #13: ① `discover()` fallbacks (request body / process env `DSH_DAEMON_DSH_BIN`, `~/.local/bin/dsh`, **the running dsh**, `~/.local/lib`, `dirname(execPath)/../lib`, `npm root -g`) and the silent catches now log; ② Homebrew `Cellar/node/<ver>` is replaced by the stable `<prefix>/bin/node`, the CLI no longer lands in Cellar, and a dead `ProgramArguments[0]` counts as registration drift and self-heals; ③ pnpm is resolved to an absolute path at install time (with a `corepack pnpm` fallback) and `PATH` is written into the plist/unit; no package manager records `no-package-manager` once; ④ install settings persist to `<dshHome>/daemon/config.json` (resolved booleans/ms) and the upgrade regenerate merges `override > env > config.json > default`, so `download` no longer silently reverts to `restart`; ⑤ reinstall no longer clears `.daemon-stopped` — only `start` and `uninstall` do. **Existing installs need `dsh_daemon_reinstall` to get the new plist PATH/node and config.json**；it also adds issue #11's **restart entry in the web GUI**: a "Restart DSH web" row in settings, a bookmarkable `/dsh-daemon/ui` control page, `POST /dsh-daemon/restart` (`auth: required` + strict same-origin, answers 202 first and lets the watchdog restart detached) and a `dsh_daemon_restart` tool; **this is the last time you need a terminal to restart**. |
 | 0.1.35 | **0.1.x and 0.2.x** | The healthy line in `status` / `dsh_daemon_status` now carries **uptime**: `Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`. It comes from this generation's `WEB_STARTED` (reset by every launch and by adoption, so its age is the process age); when the file is missing (older installs) the suffix is omitted rather than invented. Both surfaces share one `formatUptime()` and pick two units (`d`/`h`/`m`/`s`) |
 | 0.1.34 | **0.1.x and 0.2.x** | Fixes issue #9 "an upgrade regenerates the config without reusing the install port, causing endless restarts": after a package upgrade the plugin regenerates `watchdog.js` from `GEN_VERSION`, and that path forwarded the `DEFAULT_PORT` (3080) placeholder to `discover()` — where **an explicit portArg outranks every other source** (`ctx.webServer.port`, `DSH_WEB_PORT`, the default). The generated script was therefore written with `const PORT = 3080` and `.daemon-port` was overwritten too. Anyone installed on a non-default port got a watchdog watching a port nothing served: permanently "unhealthy", restarting forever. Regeneration now reuses the `.daemon-port` written at install time, and only when that file is missing/unreadable (older installs) does it let `discover()` infer the live port instead of guessing 3080. **Installs that already hit this need an explicit `dsh_daemon_reinstall port=<yours>`** |
@@ -624,6 +625,42 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.37 — the restart status never regresses + per-file suite budgets
+
+**Context**: the web restart entry shipped in 0.1.36 exposed a lie in the opposite direction. The status
+file's read-modify-write had no lock: after the watchdog (a different process) advanced the record to
+`consumed`/`healthy`, the spawn result merged its **stale snapshot** back and pushed the phase
+**back to `requested`** ⇒ the page never saw `settled` and reported a timeout for a restart that had
+**succeeded**. Review also found: in deployments without `node:fs` that branch was actually unlocked (the
+comment's "no second process writes this file" does not hold on a real filesystem); the lock was unlinked
+unconditionally in `finally`, so a holder that timed out deleted the **new** holder's lock; and when the
+status could not be written the route still answered `202`, after which the client misread "my record was
+never written" as "someone else took over" and never reloaded. On the suite side the opposite extreme: one
+global 15-minute cap for every file — on a loaded box it reports "slow" as "failed", and a hung 3-second
+file still burns 15 minutes before surfacing.
+
+1. **Monotonic phases**: every write goes through `updateRestartStatus()`, which re-reads inside the lock
+   and merges; forward-only `requested < consumed < healthy < settled`, with `settled`/`failed`/`skipped`
+   absorbing (a failure is never laundered into success); a different nonce replaces wholesale.
+   `recordSpawnResult` only sends a phase-less `{spawn}` patch, so it **cannot** move the phase.
+2. **Short cross-process lock** `.daemon-restart.status.lock` (`<ms>:<pid>:<rand>`, `wx`, dead-owner/TTL
+   reclaim, bounded spin) shared by the generated watchdog and the plugin; a lock is only removed after
+   comparing the token, so **a stalled holder never deletes someone else's lock**.
+3. **Sidecar for no-FS deployments**: the spawn diagnostic goes to `.daemon-restart.spawn` and the status
+   file stays **byte-for-byte unchanged** (that branch therefore cannot regress by construction).
+4. **No more fake `202`**: when the status cannot be written the route answers `503 {action:'retry'}` and
+   arms nothing; `409` now carries `superseded` (derived from the nonce timestamp) and the client treats
+   `superseded:false` as "outcome unknown → degraded reload".
+5. **Per-file suite budgets**: `PER_FILE_TIMEOUT_MS` gives `pluginless-health` 25 minutes (measured
+   5m57s, 4x headroom) and keeps 15 for the rest; `TIMEOUT` is separated from `FAIL` in banners, counts and
+   the summary and is **not** listed under `failing files` (exit code stays non-zero); the summary gains a
+   `RESULT:` verdict, a `slowest N` list and a ">60% of budget" self-report; `--timeout`/`--budget` exit 2
+   under `CI`/`GITHUB_ACTIONS`, and a typo'd/inert budget now exits 2 instead of silently doing nothing.
+
+**Upgrade action**: this release does **not** change the plist / systemd unit / node path, so
+`dsh_daemon_reinstall` is **not** required. If you never ran the 0.1.36 reinstall (new plist `PATH`, stable
+node path, `config.json`), running it once is still recommended.
+
 ### v0.1.36 — macOS/Homebrew resilience, persisted install settings, stop marker (issue #13)
 
 **Symptom** (issue #13, macOS + Homebrew node 26 + dsh 0.2.x): after `brew upgrade node` the LaunchAgent pointed at

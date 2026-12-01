@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.37 | **0.1.x 与 0.2.x** | 两个 follow-up：① **重启状态永不倒退**——所有写入在跨进程短锁内重读再合并，阶段单调（`requested < consumed < healthy < settled`，终态吸收），`recordSpawnResult` 只发无 phase 的补丁 ⇒ 不会再有「重启其实成功、页面却等 8 分钟报超时」；无 `node:fs` 的部署把 spawn 诊断写侧车 `.daemon-restart.spawn`（不再碰状态文件）；锁释放前比对 `<ms>:<pid>:<rand>`，绝不删别人的锁；状态写不进去时回 `503` 而不是假 `202`，`409` 增加 `superseded`，让「结果未知」降级 reload 而不是卡在「已被接管」。② **套件按文件预算**：`pluginless-health` 25 分钟、其余 15 分钟，`TIMEOUT` 不再混进 `FAIL` 也不进 `failing files`，汇总给 `RESULT:` 判定与 `slowest N`；`--timeout`/`--budget` 在 CI 下直接拒绝，参数拼错 exit 2 不再静默失效 |
 | 0.1.36 | **0.1.x 与 0.2.x** | 修 issue #13 的 mac 韧性五连：① `discover()` 回退链（请求 body / 进程 env 的 `DSH_DAEMON_DSH_BIN`、`~/.local/bin/dsh`、**运行中的 dsh**、`~/.local/lib`、`dirname(execPath)/../lib`、`npm root -g`），空 catch 改为写 watchdog 日志；② Homebrew 的 `Cellar/node/<ver>` 换成稳定的 `<prefix>/bin/node`，CLI 不再写进 Cellar，`ProgramArguments[0]` 失效算 drift 并自愈；③ 安装时解析 pnpm 绝对路径（含 `corepack pnpm` 回退）+ plist/unit 写 `PATH`，没有包管理器时只记一次 `no-package-manager`；④ 安装设置持久化到 `<dshHome>/daemon/config.json`（解析后的布尔/毫秒值），升级重生成按 `override > env > config.json > 默认` 合并，不再把 `download` 悄悄改回 `restart`；⑤ reinstall 不再清 `.daemon-stopped`，仅 `start` 与 `uninstall` 清除。**旧安装需 `dsh_daemon_reinstall` 才能拿到新 plist 的 PATH/node 与 config.json**；同时加 issue #11 的 **Web 重启入口**：设置里一行「重启 DSH web」、可收藏的 `/dsh-daemon/ui` 控制页、`POST /dsh-daemon/restart`（`auth: required` + 严格同源，先回 202 再由 watchdog 分离执行），以及 `dsh_daemon_restart` 工具；**这是最后一次需要打开终端重启** |
 | 0.1.35 | **0.1.x 与 0.2.x** | `status` / `dsh_daemon_status` 的健康行加 **uptime**：`Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`。取的是本代 `WEB_STARTED`（每次 launch 与收养都会重置，所以它的年龄就是进程年龄），文件缺失（早期安装）时不显示，不编数字。两处共用同一个 `formatUptime()` 并按 `d`/`h`/`m`/`s` 取两级 |
 | 0.1.34 | **0.1.x 与 0.2.x** | 修 issue #9「插件升级自动生成新配置时没有复用安装时的端口，导致无限重启」：包升级后插件启动会按 `GEN_VERSION` 重生成 `watchdog.js`，那条路径把 `DEFAULT_PORT`（3080）当占位符传给了 `discover()`，而 `discover()` 里**显式 portArg 的优先级最高**（高过 `ctx.webServer.port`、`DSH_WEB_PORT`、默认值）⇒ 生成物被写成 `const PORT = 3080`、`.daemon-port` 也被覆写成 3080。装在非默认端口的用户于是被 watchdog 盯着一个没人在服务的端口 ⇒ 永远「不健康」⇒ 无限重启。现在重生成先读安装时写下的 `.daemon-port` 并原样复用；文件缺失/不可读（早期版本装的）才交给 `discover()` 从运行中的 web 推断，而不是猜 3080。**已中招的安装需显式 `dsh_daemon_reinstall port=<真实端口>`** |
@@ -502,6 +503,32 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.37 — 重启状态不再倒退 + 套件按文件预算
+
+**现场**：Web 重启入口在 0.1.36 上线后暴露出一个方向相反的谎报——状态文件的「读-改-写」没有锁，
+watchdog（另一个进程）把记录推进到 `consumed`/`healthy` 之后，spawn 结果又用**旧快照**写回，把阶段
+**倒退回 `requested`** ⇒ 页面永远等不到 `settled`，8 分钟后对一次**成功的重启**报超时。同时期还发现：
+无 `node:fs` 的部署里那个分支其实也没锁（注释假设「没有第二个进程写这个文件」在真实文件系统下不成立）；
+锁在 `finally` 里无条件 unlink，卡顿超时的持有者会删掉**新持有者**的锁；状态写不进去时路由照样回
+`202`，客户端随后把「我自己的记录没写进去」误读成「别人接管了」，永不 reload。套件侧则是另一个极端：
+所有测试文件共用一个 15 分钟上限，忙时把「慢」报成「失败」，而卡死的小文件又要耗满 15 分钟才被发现。
+
+1. **阶段单调**：所有状态写入走 `updateRestartStatus()`，在锁内重读、合并后再写；前向规则
+   `requested < consumed < healthy < settled`，`settled`/`failed`/`skipped` 吸收（不许把失败洗成成功）；
+   不同 nonce 整体替换。`recordSpawnResult` 只发 `{spawn}` 这种无 phase 补丁，**物理上无法移动阶段**。
+2. **跨进程短锁** `.daemon-restart.status.lock`（`<ms>:<pid>:<rand>`、`wx`、死主/TTL 回收、有界自旋）：
+   生成物 watchdog 与插件共用同一把；释放前比对 token，**绝不删别人的锁**；丢了租约连临界区都不进。
+3. **无 FS 部署改侧车**：`spawn` 诊断写 `.daemon-restart.spawn`，状态文件**逐字节不变**（该分支因此天生不会倒退）。
+4. **不再假 `202`**：状态写不进去回 `503 {action:'retry'}` 且不写请求文件、不 spawn；`409` 增加
+   `superseded`（按 nonce 内嵌时间戳判断），客户端把 `superseded:false` 归入「结果未知 → 降级 reload」。
+5. **套件按文件预算**：`PER_FILE_TIMEOUT_MS` 只给 `pluginless-health` 25 分钟（实测 5m57s，4× 余量），其余仍 15 分钟；
+   `TIMEOUT` 与 `FAIL` 在 banner/汇总/计数上分开，且**不进** `failing files`（退出码仍非 0）；
+   汇总加 `RESULT:` 判定、`slowest N` 慢名单、以及「用量 > 预算 60%」的自报；`--timeout`/`--budget`
+   在 `CI`/`GITHUB_ACTIONS` 下直接 exit 2，拼错/不生效的预算现在一律 exit 2 而不是静默忽略。
+
+**升级动作**：本版**不改** plist / systemd unit / node 路径，因此**不需要** `dsh_daemon_reinstall`。
+若你尚未跑过 0.1.36 的 reinstall（拿新的 plist `PATH`、稳定 node 路径与 `config.json`），仍然建议跑一次。
+
 ### v0.1.36 — macOS/Homebrew 韧性 + 安装设置持久化 + stop 标记（issue #13）
 
 **现场**（issue #13，macOS + Homebrew node 26 + dsh 0.2.x）：`brew upgrade node` 后 LaunchAgent 指向被删掉的
