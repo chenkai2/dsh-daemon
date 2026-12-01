@@ -126,10 +126,15 @@ for (const name of ['01-sleep.test.js', '02-sleep.test.js']) {
 // that TIMEOUTs, and its neighbours must still PASS.
 const jobsHangDir = path.join(tmp, 'jobs-hang');
 fs.mkdirSync(jobsHangDir, { recursive: true });
+// Each fixture prints its OWN line, so `blockContiguous` can prove the output
+// landed inside this file's block rather than merely that a header exists.
+const chattySleep = (name, ms) => fixtureHead(name)
+  + "\nconsole.log('[" + name + "] start');\n"
+  + 'setTimeout(function () { process.exit(0); }, ' + ms + ');\n';
 for (const [name, body] of Object.entries({
-  '01-pass.test.js': sleepFixture('01-pass', 300),
+  '01-pass.test.js': chattySleep('01-pass', 300),
   '02-hang.test.js': fixtureHead('02-hang') + "\nconsole.log('fixture 02-hang output: hanging');\nsetInterval(function () {}, 1000);\n",
-  '03-pass.test.js': sleepFixture('03-pass', 300),
+  '03-pass.test.js': chattySleep('03-pass', 300),
 })) fs.writeFileSync(path.join(jobsHangDir, name), body);
 
 // stdout and stderr are kept apart on purpose: the validations below are
@@ -180,18 +185,33 @@ function verdict(runText, name) {
   return null;
 }
 
-// "This file's output is ONE block": from its `▶` header up to its own `===`
-// verdict line there must be no other file's header (and the line we stop at
-// must be its own verdict). This is the readable-log promise of `--jobs N`: a
-// banner or a `[FAIL]` line can never land in the middle of another file's
-// output, even though the files themselves run at the same time.
-function blockContiguous(runText, name) {
+// "This file's output is ONE block": its own output line must sit strictly
+// BETWEEN its `▶` header and its own `===` verdict, with no sibling header in
+// between. This is the readable-log promise of `--jobs N`: a banner or a
+// `[FAIL]` line can never land in the middle of another file's output, even
+// though the files themselves run at the same time.
+//
+// `needle` is not optional in spirit: without it this helper would also pass a
+// runner that printed the header and the verdict and simply DROPPED the child's
+// stdout — exactly the regression the buffering could introduce. The caller
+// therefore names the line only that fixture prints, and the index comparison
+// below is what makes "output ended up in someone else's block" go red.
+function blockContiguous(runText, name, needle) {
   const lines = String(runText || '').split('\n');
   const start = lines.findIndex((l) => l.startsWith('▶ ') && l.indexOf(name) >= 0);
   if (start < 0) return false;
+  // First line carrying this fixture's own output AFTER its header. If it only
+  // appears after a sibling's header (or before its own), the block is broken.
+  let outAt = -1;
+  if (needle) {
+    outAt = lines.findIndex((l, i) => i > start && l.indexOf(needle) >= 0);
+    if (outAt < 0) return false;
+  }
   for (let i = start + 1; i < lines.length; i += 1) {
     if (lines[i].startsWith('▶ ')) return false;
-    if (lines[i].startsWith('=== ')) return lines[i].indexOf(name) >= 0;
+    if (lines[i].startsWith('=== ')) {
+      return lines[i].indexOf(name) >= 0 && (!needle || outAt < i);
+    }
   }
   return false;
 }
@@ -519,12 +539,30 @@ function summaryOrder(runText) {
     brief(jobHang.text, 8));
   check('--jobs 2 下超时退出码非 0',
     jobHang.code !== 0 && !jobHang.timedOut, 'code=' + jobHang.code);
-  check('--jobs 2 下每个文件的输出仍然是一整块（hang 之前打的字也在它自己块里）',
-    blockContiguous(jobHang.text, '01-pass.test.js')
-      && blockContiguous(jobHang.text, '02-hang.test.js')
-      && blockContiguous(jobHang.text, '03-pass.test.js')
-      && jobHang.text.indexOf('fixture 02-hang output: hanging') >= 0,
+  check('--jobs 2 下每个文件的输出仍然是一整块（自己的输出落在自己的 ▶ 与 verdict 之间）',
+    blockContiguous(jobHang.text, '01-pass.test.js', '[01-pass] start')
+      && blockContiguous(jobHang.text, '02-hang.test.js', 'fixture 02-hang output: hanging')
+      && blockContiguous(jobHang.text, '03-pass.test.js', '[03-pass] start'),
     brief(jobHang.text, 14));
+
+  // ...and that assertion must not be vacuous. Break a COPY of the runner so the
+  // buffered child output is never flushed (headers and verdicts still print,
+  // so every file still "PASS"es): the block check has to go red on the copy.
+  const dropFlush = injectCopy('drop-flush', (src) => src.replace(
+    '        sink.flush();\n        record(i, entry, r);',
+    '        record(i, entry, r);'));
+  const dropFlushRun = dropFlush
+    ? runScript(dropFlush, ['--dir', jobsHangDir, '--jobs', '2', '--budget', '02-hang=600'])
+    : null;
+  check('夹具自己的输出被丢掉时 blockContiguous 会红（断言不是空转）',
+    !!dropFlushRun
+      && verdict(dropFlushRun.text, '01-pass.test.js') === 'PASS'
+      && dropFlushRun.text.indexOf('[01-pass] start') < 0
+      && !blockContiguous(dropFlushRun.text, '01-pass.test.js', '[01-pass] start'),
+    dropFlushRun
+      ? 'code=' + dropFlushRun.code + ' hasOut=' + (dropFlushRun.text.indexOf('[01-pass] start') >= 0)
+        + ' ' + brief(dropFlushRun.text, 8)
+      : 'transform matched nothing');
 
   // (f) Mixed results under concurrency: same counts, same RESULT line, same
   //     non-zero exit, and a summary in PLAN order rather than completion order.
