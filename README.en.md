@@ -522,7 +522,7 @@ node test/restart-entry.test.js                 # #11: restart route (202/403/40
 node test/pluginless-health-giveup-404.test.js         # G+K+L: /health 404 with a live core stops restarting (state file, both verdicts, live PID, a fresh watchdog leaves it alone)
 node test/pluginless-health-503-restarts.test.js       # H: /health 503 is a real fault => restarts as before (>=2 in one window), never pluginless
 node test/pluginless-health-dead-core.test.js          # I: the port is held by a non-dsh process (manifest 404 + / 404) => must still restart, never pluginless
-node test/pluginless-health-404-not-pluginless.test.js # J: manifest 404 but / answers 401 => the deliberately accepted-wide rule: exactly one start
+node test/pluginless-health-404-not-pluginless.test.js # J: manifest 404 but / answers 401 => the deliberately accepted-wide rule: exactly one start and the state file is written
 node test/pluginless-health-401-not-pluginless.test.js # M: /health 401 (auth fence) => gives up, records code=401, both verdicts agree
 ```
 

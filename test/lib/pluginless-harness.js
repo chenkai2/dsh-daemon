@@ -222,10 +222,33 @@ async function reap(child, budgetMs = 5000) {
 }
 
 // ---- sandbox ---------------------------------------------------------------
+// ONE SANDBOX PER PROCESS, enforced below.
+//
+// prepare() writes HOME / DSH_HOME / PATH / FAKE_WEB_MARKER into process.env,
+// because every child the sandbox spawns (generated watchdog, fake `dsh web`,
+// one-shot --status/--restart CLI) inherits the environment rather than getting
+// an explicit one. That makes the ISOLATION PER PROCESS, not per object: a
+// second createSandbox() in the same process would silently re-point the
+// environment of everything spawned afterwards, and the two sandboxes would
+// then share whichever fake web answered last. Which is exactly why the five
+// pluginless-health windows are five PROCESSES.
+//
+// Consequence for whoever parallelises the suite (PR B): fan out with child
+// processes, never worker_threads and never in-process imports of two test
+// files — those share process.env and would defeat this isolation.
+let sandboxCreated = false;
+
 // Per-file fixture: temp HOME, fake `dsh` package, fake browser openers, marker
 // files, and the helpers that read them. Everything mutable hangs off the
 // returned object; nothing here is shared between files or processes.
 function createSandbox() {
+  if (sandboxCreated) {
+    throw new Error('test/lib/pluginless-harness.js: one sandbox per process. '
+      + 'prepare() points HOME/DSH_HOME/PATH/FAKE_WEB_MARKER at the sandbox for every child it spawns, '
+      + 'so a second sandbox would silently re-point this process\'s children at it. '
+      + 'Run each window in its own process (see the header: PR B must use child processes, not worker_threads).');
+  }
+  sandboxCreated = true;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-daemon-pluginless-'));
   const home = path.join(tmp, 'home');
   const dshHome = path.join(home, '.dsh');
@@ -464,6 +487,9 @@ function createSandbox() {
 
   // Teardown: watchdog -> web -> directory (same order and reasons as above).
   // Only ever the private mkdtemp sandbox — never a real ~/.dsh.
+  // NOTE: this REMOVES the sandbox, including watchdog.log. Read anything you
+  // want to report with captureEvidence() BEFORE calling it, or a failing file
+  // prints an empty evidence block.
   sb.dispose = async () => {
     await sb.reapResident();
     await sb.killWatchdogs();
@@ -474,6 +500,17 @@ function createSandbox() {
   };
 
   return sb;
+}
+
+// ---- failure evidence ------------------------------------------------------
+// The one place a failing file's on-disk evidence is captured, so the ORDER
+// cannot drift per file: read first, dispose second. PR #20 review: the five
+// files used to read the tail AFTER dispose(), which had already rm -rf'd the
+// sandbox, so every red run printed `<empty>` and the only on-disk log was gone.
+// `failures` is the caller's counter; no evidence is collected on a green run.
+function captureEvidence(sb, failures) {
+  if (!failures) return '';
+  return sb.logTail(16);
 }
 
 // ---- one observation window ------------------------------------------------
@@ -543,6 +580,7 @@ module.exports = {
   GIVE_UP_LINE_MATCH,
   GIVE_UP_LINE_MATCH_401,
   brief,
+  captureEvidence,
   createChecker,
   createSandbox,
   establishPluginless,

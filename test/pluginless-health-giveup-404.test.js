@@ -27,8 +27,10 @@
 // header for the contract (per-file temp HOME and port, no shared state).
 'use strict';
 const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const {
-  ANCHOR_WAIT_MS, GIVE_UP_LINE_MATCH, PLUGIN_NOT_ACTIVE, VERDICT_ALIVE_404, brief,
+  ANCHOR_WAIT_MS, GIVE_UP_LINE_MATCH, PLUGIN_NOT_ACTIVE, VERDICT_ALIVE_404, brief, captureEvidence,
   createChecker, createSandbox, establishPluginless, runWindow, verdictLines,
   verdictPidFrom, waitFor,
 } = require('./lib/pluginless-harness');
@@ -230,16 +232,46 @@ const check = t.check;
     check('L4 the running dsh web was left alone (same PID)',
       anchored && sb.pidFromFile('.dsh-web.pid') === webPid,
       'webPid=' + webPid + ' now=' + sb.pidFromFile('.dsh-web.pid'));
+
+    // ===== N: a failing file keeps its on-disk evidence ====================
+    // PR #20 review: the five files used to read the watchdog tail AFTER
+    // dispose(), and dispose() rm -rf's the sandbox — every red run printed
+    // `<empty>` and lost the only log on disk. The fixture drives the real
+    // teardown helper (captureEvidence) through a genuinely failed check in
+    // BOTH orders, so this pins the ordering instead of the happy path: a
+    // tail that survives only because dispose() forgot to delete would fail
+    // the `legacy` half.
+    const fixture = path.join(__dirname, 'lib', 'pluginless-diagnostics.fixture.js');
+    const runFixture = (extra) => {
+      const out = execFileSync(process.execPath, [fixture].concat(extra || []),
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const line = out.split('\n').find((l) => l.indexOf('DIAG ') === 0) || '';
+      return line ? JSON.parse(line.slice('DIAG '.length)) : null;
+    };
+    const diagFixed = runFixture();
+    const diagLegacy = runFixture(['--legacy-after-dispose']);
+    check('N1 evidence is read before dispose: a failing file prints its tail, reading after prints `<empty>`',
+      !!diagFixed && !!diagLegacy
+      && diagFixed.failures === 1 && diagLegacy.failures === 1
+      && diagFixed.evidence.indexOf('not restarting') >= 0
+      && diagLegacy.evidence === '<empty>'
+      && diagFixed.sandboxGone && diagLegacy.sandboxGone,
+      'read-before=' + JSON.stringify(diagFixed && diagFixed.evidence)
+      + ' read-after=' + JSON.stringify(diagLegacy && diagLegacy.evidence));
   } catch (e) {
     t.unexpected(e);
   } finally {
     // Teardown order: watchdog -> web -> directory. A surviving watchdog is
     // what kept the incident going (it relaunches the web, i.e. opens another
     // tab), so it must never outlive this test.
+    // Read the evidence BEFORE dispose(): dispose() removes the sandbox (and with
+    // it watchdog.log), so a tail read afterwards prints `<empty>` and a red run
+    // loses the only on-disk log. Same order as the pre-split single file.
+    const evidence = captureEvidence(sb, t.failures);
     await sb.dispose();
     if (t.failures) {
       console.log('\n--- watchdog.log tail (evidence) ---');
-      console.log(sb.logTail(16));
+      console.log(evidence);
     }
     console.log(t.failures ? '\nFAILED (' + t.failures + ')'
       : '\npluginless-health-giveup-404 tests passed (G: a /health 404 with a live core stops restarting'

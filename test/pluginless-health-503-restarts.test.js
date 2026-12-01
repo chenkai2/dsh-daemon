@@ -11,7 +11,7 @@
 'use strict';
 const fs = require('node:fs');
 const {
-  VERDICT_ALIVE_404, brief, createChecker, createSandbox, runWindow, verdictLines,
+  VERDICT_ALIVE_404, brief, captureEvidence, createChecker, createSandbox, runWindow, verdictLines,
 } = require('./lib/pluginless-harness');
 
 const sb = createSandbox();
@@ -46,10 +46,14 @@ const check = t.check;
   } catch (e) {
     t.unexpected(e);
   } finally {
+    // Read the evidence BEFORE dispose(): dispose() removes the sandbox (and with
+    // it watchdog.log), so a tail read afterwards prints `<empty>` and a red run
+    // loses the only on-disk log. Same order as the pre-split single file.
+    const evidence = captureEvidence(sb, t.failures);
     await sb.dispose();
     if (t.failures) {
       console.log('\n--- watchdog.log tail (evidence) ---');
-      console.log(sb.logTail(16));
+      console.log(evidence);
     }
     console.log(t.failures ? '\nFAILED (' + t.failures + ')'
       : '\npluginless-health-503-restarts tests passed (H: a broken plugin that still serves /health 503'
