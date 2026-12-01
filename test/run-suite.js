@@ -77,6 +77,13 @@ const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 // Grace between SIGTERM and SIGKILL when a file times out. Long enough for a
 // test to run its own `finally` cleanup, short enough to not stall a run.
 const KILL_GRACE_MS = 5000;
+// How long a finished child may keep its stdout/stderr pipes open before the
+// runner stops waiting for them. `close` is the event that guarantees the
+// output is fully drained (`exit` can fire while stdio is still open, which is
+// how a truncated last block would happen), so `close` is the normal path; this
+// bound only covers the pathological case of a grandchild that inherited the
+// pipes and outlives the test, which must not turn a PASS into a TIMEOUT.
+const STDIO_CLOSE_GRACE_MS = 2000;
 // How many entries the final summary's slow tail lists. `--slowest <n>` changes
 // it, `--slowest 0` turns it off.
 const DEFAULT_SLOWEST = 3;
@@ -564,6 +571,11 @@ function runEntry(entry, sink, jobs) {
     let timedOut = false;
     let hardKillTimer = null;
     let finished = false;
+    // `close` bookkeeping (see the handlers below): declared here so `finish`
+    // can always clear the grace timer, whatever order the events arrive in.
+    let exitInfo = null;
+    let closed = false;
+    let closeGraceTimer = null;
 
     const child = spawn(process.execPath, entry.argv, {
       cwd: ROOT,
@@ -606,21 +618,56 @@ function runEntry(entry, sink, jobs) {
       runningChildren.delete(child);
       clearTimeout(timer);
       if (hardKillTimer) clearTimeout(hardKillTimer);
+      if (closeGraceTimer) clearTimeout(closeGraceTimer);
       resolve(Object.assign({ ms: Date.now() - started, timedOut }, result));
     };
 
     child.on('error', (err) => finish({ status: 'FAIL', detail: 'spawn failed: ' + err.message, code: null }));
-    child.on('exit', (code, signal) => {
-      if (hardKillTimer) {
-        // A timed-out file exited on SIGTERM; make sure nothing in its group
-        // survived before the next file starts.
-        killGroup('SIGKILL');
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
+
+    // The verdict is taken from `close`, not `exit`. Node's docs are explicit
+    // that at `exit` the stdio streams may still be open, and a `'data'` event
+    // that lands after we have already resolved would be dropped — in `--jobs`
+    // mode that means the last chunk of a file's block silently disappearing
+    // from the log. `close` fires once the process has ended AND its pipes are
+    // drained, so it is the only event that can promise "the block is complete".
+    const settle = (code, signal) => {
       if (timedOut) finish({ status: 'TIMEOUT', detail: '', code, signal });
       else if (code === 0) finish({ status: 'PASS', detail: '', code, signal });
       else finish({ status: 'FAIL', detail: 'exit ' + (code === null ? signal : code), code, signal });
+    };
+
+    // A timed-out file exited on SIGTERM; make sure nothing in its group
+    // survived before the next file starts.
+    const reapGroup = () => {
+      if (!hardKillTimer) return;
+      killGroup('SIGKILL');
+      clearTimeout(hardKillTimer);
+      hardKillTimer = null;
+    };
+
+    child.on('exit', (code, signal) => {
+      exitInfo = { code, signal };
+      reapGroup();
+      if (closed) return;
+      // Bounded: a leaked pipe must not hold the run hostage (see
+      // STDIO_CLOSE_GRACE_MS). Say so instead of pretending the block is exact.
+      closeGraceTimer = setTimeout(() => {
+        if (closed) return;
+        closed = true;
+        sink.out('\n--- stdout/stderr still open ' + fmtDuration(STDIO_CLOSE_GRACE_MS)
+          + ' after exit (a child inherited the pipe?): not waiting any longer ---\n');
+        settle(exitInfo.code, exitInfo.signal);
+      }, STDIO_CLOSE_GRACE_MS);
+    });
+
+    child.on('close', (code, signal) => {
+      closed = true;
+      if (closeGraceTimer) clearTimeout(closeGraceTimer);
+      reapGroup();
+      // Prefer the exit status over close's (they agree unless we only got
+      // `close`, e.g. a spawn failure path).
+      const info = exitInfo || { code, signal };
+      settle(info.code, info.signal);
     });
   });
 }
@@ -786,8 +833,12 @@ async function main() {
   };
 
   if (opts.jobs === 1) {
-    // The serial path is byte-for-byte the pre-`--jobs` runner: stream output as
-    // it arrives, one `▶` line before each file.
+    // The serial path is the pre-`--jobs` runner: output is streamed as it
+    // arrives, one `▶` line before each file, same banners, same summary. Its
+    // output is NOT byte-identical to the old runner — the header (and `--list`)
+    // now carry one extra `jobs: N` field, and children see `DSH_TEST_JOBS`.
+    // Everything else, i.e. the per-file verdicts, the TIMEOUT section, the
+    // summary and the exit code, is unchanged.
     for (let i = 0; i < plan.entries.length; i += 1) {
       const entry = plan.entries[i];
       process.stdout.write('\n▶ ' + entry.label + '\n');
