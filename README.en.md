@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.38 | **0.1.x and 0.2.x** | **Test infra and the publish pipeline only — no runtime change**: (1) `pluginless-health` is split into 5 independent files by observation window (G/H/I/J/M), so a failure names **which window** broke; (2) the test runner gains `--jobs N` (one child process per file, per-file buffered output, anchor waits scaled with concurrency) and `publish.yml` moves to `--jobs 3` per the acceptance gate => the release suite drops from **9m31s to 3m41s**, measured at **3m26s** on the real 2-vCPU CI runner; (3) two pre-existing flakes that concurrency exposed are fixed (`restart-request`'s `settled` assertion was racing the design; the slowest-N fixtures 500/250ms could reorder under load) |
 | 0.1.37 | **0.1.x and 0.2.x** | Two follow-ups: ① **the restart status never regresses** — every write re-reads and merges under a short cross-process lock, the phase is monotonic (`requested < consumed < healthy < settled`, terminal states absorbing), and `recordSpawnResult` sends a phase-less patch ⇒ no more "the restart succeeded but the page waited 8 minutes and reported a timeout"; deployments without `node:fs` write the spawn diagnostic to the sidecar `.daemon-restart.spawn` (never touching the status file); a lock is only released after comparing `<ms>:<pid>:<rand>`, so a stalled holder never deletes someone else's lock; if the status cannot be written the route answers `503` instead of a fake `202`, and `409` now carries `superseded` so "outcome unknown" degrades to a reload instead of a dead end. ② **Per-file timeout budgets** for the suite: `pluginless-health` gets 25 minutes, everything else 15; `TIMEOUT` is no longer lumped with `FAIL` nor listed under `failing files`, and the summary prints a `RESULT:` verdict plus `slowest N`; `--timeout`/`--budget` are refused under CI and a typo now exits 2 instead of silently doing nothing |
 | 0.1.36 | **0.1.x and 0.2.x** | Fixes all five macOS-hardening items of issue #13: ① `discover()` fallbacks (request body / process env `DSH_DAEMON_DSH_BIN`, `~/.local/bin/dsh`, **the running dsh**, `~/.local/lib`, `dirname(execPath)/../lib`, `npm root -g`) and the silent catches now log; ② Homebrew `Cellar/node/<ver>` is replaced by the stable `<prefix>/bin/node`, the CLI no longer lands in Cellar, and a dead `ProgramArguments[0]` counts as registration drift and self-heals; ③ pnpm is resolved to an absolute path at install time (with a `corepack pnpm` fallback) and `PATH` is written into the plist/unit; no package manager records `no-package-manager` once; ④ install settings persist to `<dshHome>/daemon/config.json` (resolved booleans/ms) and the upgrade regenerate merges `override > env > config.json > default`, so `download` no longer silently reverts to `restart`; ⑤ reinstall no longer clears `.daemon-stopped` — only `start` and `uninstall` do. **Existing installs need `dsh_daemon_reinstall` to get the new plist PATH/node and config.json**；it also adds issue #11's **restart entry in the web GUI**: a "Restart DSH web" row in settings, a bookmarkable `/dsh-daemon/ui` control page, `POST /dsh-daemon/restart` (`auth: required` + strict same-origin, answers 202 first and lets the watchdog restart detached) and a `dsh_daemon_restart` tool; **this is the last time you need a terminal to restart**. |
 | 0.1.35 | **0.1.x and 0.2.x** | The healthy line in `status` / `dsh_daemon_status` now carries **uptime**: `Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`. It comes from this generation's `WEB_STARTED` (reset by every launch and by adoption, so its age is the process age); when the file is missing (older installs) the suffix is omitted rather than invented. Both surfaces share one `formatUptime()` and pick two units (`d`/`h`/`m`/`s`) |
@@ -694,6 +695,29 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.38 — faster release suite (test infra and pipeline only, no runtime change)
+
+**Context**: after 0.1.36 the suite grew from 12 files to 26 steps, with `pluginless-health` alone taking **5m57s**
+(69%), so the publish job ran ~9.5 minutes. That one file also bundled **5 independent observation windows**, so a
+failure only said "the big file is red". Two **pre-existing** timing-fragile assertions were found along the way:
+`restart-request` demanded `phase === 'settled'` **immediately** after `done: healthy` (but `settled` is written later,
+after the auth wait), and the slowest-N fixtures (500ms vs 250ms) could reorder under load.
+
+1. **Split by observation window**: `pluginless-health` -> 5 files (`giveup-404` holds G+K+L, `503-restarts`,
+   `dead-core`, `404-not-pluginless`, `401-not-pluginless`), with the assertion set **unchanged** (49 checks plus one
+   anti-vacuity assertion added while reworking).
+2. **`--jobs N`**: one child process per file (the sandbox is wired via `process.env`; `worker_threads` or in-process
+   multi-file loading is forbidden), output buffered per file so blocks never interleave; `--timeout`/`--budget` stay
+   refused under CI, `--jobs` is allowed.
+3. **Anchor waits scale with concurrency**: `ANCHOR_WAIT_MS` 45s becomes `45s x min(jobs,3)` (cap 135s) when
+   `--jobs > 1`, and the failure text says it was scaled.
+4. **Gate** (all green + critical-path files <= 1.20x + no TIMEOUT, largest passing N): N=3 gives **10/10 green,
+   3m41s** locally with **1.05x** critical-path inflation (all-files worst 2.00x: a 2s file becoming 4s, i.e. 2s
+   absolute), and **3m26s** on the real 2-vCPU CI runner.
+5. **`publish.yml`**: `npm run test:ci -- --jobs 3`, `timeout-minutes` 30 -> **20**.
+
+**Upgrade action**: **none**. This release does not touch `lib/`, the plist/unit or the CLI behaviour, so
+`dsh_daemon_reinstall` is not needed. If you only use the daemon, you can skip this version.
 ### v0.1.37 — the restart status never regresses + per-file suite budgets
 
 **Context**: the web restart entry shipped in 0.1.36 exposed a lie in the opposite direction. The status
