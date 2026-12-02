@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.38 | **0.1.x 与 0.2.x** | **只改测试与发版流水线，无运行时行为变化**：① `pluginless-health` 按 5 个观察窗口拆成独立文件（G/H/I/J/M），失败时直接指出**是哪个窗口**；② 测试 runner 新增 `--jobs N`（每文件一个子进程，输出按文件整块打印，锚点等待随并发缩放），`publish.yml` 按门禁切到 `--jobs 3` ⇒ 发版测试从 **9m31s 降到 3m41s**，真实 2 vCPU CI 实测 **3m26s**；③ 顺带修掉两条被并发照出来的既有 flake（`restart-request` 的 `settled` 断言与设计赛跑、慢名单夹具 500/250ms 在负载下反序）|
 | 0.1.37 | **0.1.x 与 0.2.x** | 两个 follow-up：① **重启状态永不倒退**——所有写入在跨进程短锁内重读再合并，阶段单调（`requested < consumed < healthy < settled`，终态吸收），`recordSpawnResult` 只发无 phase 的补丁 ⇒ 不会再有「重启其实成功、页面却等 8 分钟报超时」；无 `node:fs` 的部署把 spawn 诊断写侧车 `.daemon-restart.spawn`（不再碰状态文件）；锁释放前比对 `<ms>:<pid>:<rand>`，绝不删别人的锁；状态写不进去时回 `503` 而不是假 `202`，`409` 增加 `superseded`，让「结果未知」降级 reload 而不是卡在「已被接管」。② **套件按文件预算**：`pluginless-health` 25 分钟、其余 15 分钟，`TIMEOUT` 不再混进 `FAIL` 也不进 `failing files`，汇总给 `RESULT:` 判定与 `slowest N`；`--timeout`/`--budget` 在 CI 下直接拒绝，参数拼错 exit 2 不再静默失效 |
 | 0.1.36 | **0.1.x 与 0.2.x** | 修 issue #13 的 mac 韧性五连：① `discover()` 回退链（请求 body / 进程 env 的 `DSH_DAEMON_DSH_BIN`、`~/.local/bin/dsh`、**运行中的 dsh**、`~/.local/lib`、`dirname(execPath)/../lib`、`npm root -g`），空 catch 改为写 watchdog 日志；② Homebrew 的 `Cellar/node/<ver>` 换成稳定的 `<prefix>/bin/node`，CLI 不再写进 Cellar，`ProgramArguments[0]` 失效算 drift 并自愈；③ 安装时解析 pnpm 绝对路径（含 `corepack pnpm` 回退）+ plist/unit 写 `PATH`，没有包管理器时只记一次 `no-package-manager`；④ 安装设置持久化到 `<dshHome>/daemon/config.json`（解析后的布尔/毫秒值），升级重生成按 `override > env > config.json > 默认` 合并，不再把 `download` 悄悄改回 `restart`；⑤ reinstall 不再清 `.daemon-stopped`，仅 `start` 与 `uninstall` 清除。**旧安装需 `dsh_daemon_reinstall` 才能拿到新 plist 的 PATH/node 与 config.json**；同时加 issue #11 的 **Web 重启入口**：设置里一行「重启 DSH web」、可收藏的 `/dsh-daemon/ui` 控制页、`POST /dsh-daemon/restart`（`auth: required` + 严格同源，先回 202 再由 watchdog 分离执行），以及 `dsh_daemon_restart` 工具；**这是最后一次需要打开终端重启** |
 | 0.1.35 | **0.1.x 与 0.2.x** | `status` / `dsh_daemon_status` 的健康行加 **uptime**：`Web server: ✅ healthy on 127.0.0.1:3080 (PID 90078) · up 2h 15m`。取的是本代 `WEB_STARTED`（每次 launch 与收养都会重置，所以它的年龄就是进程年龄），文件缺失（早期安装）时不显示，不编数字。两处共用同一个 `formatUptime()` 并按 `d`/`h`/`m`/`s` 取两级 |
@@ -562,6 +563,26 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.38 — 发版测试提速（只改测试与流水线，无运行时变化）
+
+**现场**：0.1.36 之后套件从 12 个文件涨到 26 步，`pluginless-health` 一个文件就占 **5m57s**（69%）；发版流水线
+因此要跑 ~9.5 分钟，且它内部是 5 个彼此独立的观察窗口却挤在一个文件里——红的时候只知道「这个大文件红了」。
+同时发现两条**既有**的时序脆弱断言：`restart-request` 在 `done: healthy` 之后**立刻**要求 `phase==='settled'`
+（而 `settled` 是随后 auth 等待才写的），以及慢名单夹具 500ms/250ms 的 2 倍差距在负载下会反序。
+
+1. **按观察窗口拆分**：`pluginless-health` → 5 个文件（`giveup-404` 含 G+K+L、`503-restarts`、`dead-core`、
+   `404-not-pluginless`、`401-not-pluginless`），断言集合**逐条不变**（49 条，外加重做时新增的 1 条防假绿断言）。
+2. **`--jobs N`**：每文件一个子进程（沙箱经 `process.env` 注入，禁止 `worker_threads`/同进程多文件），
+   输出按文件攒块打印、不交错；`--timeout`/`--budget` 在 CI 下仍拒绝，`--jobs` 允许。
+3. **锚点随并发缩放**：`ANCHOR_WAIT_MS` 45s 在 `--jobs>1` 时按 `min(jobs,3)` 放大（上限 135s），
+   失败文案写明已缩放——否则忙时「锚点没等到」会伪装成普通断言失败。
+4. **门禁**（口径：全绿 + 关键路径文件 ≤1.20x + 无 TIMEOUT，取通过的最大 N）：N=3 本机 **10/10 全绿、3m41s**、
+   关键路径最大膨胀 **1.05x**（全部文件最差 2.00x，是 2s 文件变 4s，绝对代价 2 秒）；真实 2 vCPU CI **3m26s**。
+5. **`publish.yml`**：`npm run test:ci -- --jobs 3`，`timeout-minutes: 30` → **20**（绿跑约 4 分钟，20 分钟还没结束
+   就是卡在某个文件的预算上）。
+
+**升级动作**：**无需任何动作**。本版不改 `lib/`、不改 plist/unit、不改 CLI 行为；`dsh_daemon_reinstall` 不需要。
+若你只是使用者，可以跳过这一版。
 ### v0.1.37 — 重启状态不再倒退 + 套件按文件预算
 
 **现场**：Web 重启入口在 0.1.36 上线后暴露出一个方向相反的谎报——状态文件的「读-改-写」没有锁，
