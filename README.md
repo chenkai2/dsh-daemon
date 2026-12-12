@@ -212,6 +212,21 @@ dsh-daemon logs — dsh web startup diagnostics
 3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后分离重启」，描述里明确写了要先告知用户
    会重启当前会话所在的服务。
 
+#### 设置槽位随 dsh 版本自动选择
+
+这一行注册到哪个设置槽位，由运行中的 dsh 版本决定（阈值 **0.2.3-alpha.3**）：
+
+- dsh **≥ 0.2.3-alpha.3**：显示在 **设置 → 通用 → 更新（Updates）** 分组里
+  （分组槽位 `settings.general.group.updates.item` 由该版本引入）；
+- dsh **0.2.2 及更早**：显示在**未分组的通用列表**里（平铺槽位 `settings.general.item`）。
+
+两个槽位**不会同时注册**：平铺槽在 0.3.0 里仍然被渲染，同时注册会看到两行。客户端挂载前向
+`GET /dsh-daemon/client-info` 询问一次（2 秒上限）；请求失败、非 2xx、JSON 不合法或版本未知时
+**保守回落到平铺槽位**——它对 0.2.2 和 0.3.0 都有效，宁可这一行出现在未分组列表，也不让它
+因为槽位不存在而静默消失。
+
+`/dsh-daemon/ui` 控制页在**所有版本**都可用，不依赖 client row，也不受这个槽位选择影响。
+
 #### 请求文件兜底与可判定结果
 
 - 路由/工具在返回 `202` 前写入两份状态：`.daemon-restart.request`（`{nonce, port, at}`）与

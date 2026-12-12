@@ -289,7 +289,16 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     check('client bundle is a silent no-op without window or __ModuleLoader__', guardError === null, String(guardError && guardError.stack));
 
     let registration = null;
-    vm.runInNewContext(clientSrc, { window: { __DSH_DAEMON_TEST__: true, __ModuleLoader__: { load(r) { registration = r; } } } });
+    // The client probes /dsh-daemon/client-info before it registers; this
+    // sandbox answers "grouped slot available" so the default case below keeps
+    // exercising the new-dsh path. `vm` supplies its own globals, so fetch and
+    // timers must be injected explicitly.
+    const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
+    const groupedFetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, groupedSettingsSlot: true }) });
+    vm.runInNewContext(clientSrc, {
+      window: { __DSH_DAEMON_TEST__: true, __ModuleLoader__: { load(r) { registration = r; } } },
+      fetch: groupedFetch, setTimeout, clearTimeout,
+    });
     const required = [];
     const fakeReact = { createElement() { return { type: 'div' }; }, useState(v) { return [v, () => {}]; } };
     const clientExports = registration && registration.factory((name) => {
@@ -306,14 +315,14 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       !!prodExports && prodExports.__test === undefined && typeof prodExports.apply === 'function');
 
     function makeClientCtx() {
-      const rows = []; const effects = []; let slotName = null;
+      const rows = []; const effects = []; const injected = []; let slotName = null;
       return {
-        rows, effects,
+        rows, effects, injected,
         slotName: () => slotName,
         ctx: {
           effect(fn) { const disposal = fn(); effects.push(disposal); return () => { if (typeof disposal === 'function') disposal(); }; },
           slots: {
-            inject(name, factory) { slotName = name; return factory(); },
+            inject(name, factory) { slotName = name; injected.push(name); return factory(); },
             register(options, component) {
               if (rows.some((row) => row.options.id === options.id)) throw new Error('duplicate slot registration for ' + options.id);
               const row = { options, component }; rows.push(row);
@@ -325,13 +334,104 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     }
     const cc = makeClientCtx();
     try { clientExports.apply(cc.ctx); } catch (e) { /* asserted below */ }
+    await flush();
     check('client row mounts in settings.general.group.updates.item through ctx.effect',
       cc.slotName() === 'settings.general.group.updates.item' && cc.rows.length === 1 && cc.effects.length === 1,
       'slot=' + cc.slotName() + ' rows=' + cc.rows.length + ' effects=' + cc.effects.length);
     let hotError = null;
     try { cc.effects[0](); clientExports.apply(cc.ctx); } catch (e) { hotError = e; }
+    await flush();
     check('client apply survives a hot update (old row released, new one registers)',
       hotError === null && cc.rows.length === 1 && cc.effects.length === 2, String(hotError));
+
+    // ---- slot selection: grouped vs flat, by dsh version -------------------
+    // The grouped Updates slot only exists on dsh >= 0.2.3-alpha.3. On 0.2.2 the
+    // row must land in the flat General list; an unavailable/failed probe must
+    // fall back to that same flat slot. Registering both would show two rows on
+    // new dsh, so every case must inject EXACTLY ONE slot name.
+    async function loadClient(fetchImpl, opts) {
+      const o = opts || {};
+      let reg = null;
+      vm.runInNewContext(clientSrc, {
+        window: { __DSH_DAEMON_TEST__: true, __ModuleLoader__: { load(r) { reg = r; } } },
+        fetch: fetchImpl,
+        setTimeout: o.setTimeout || setTimeout,
+        clearTimeout: o.clearTimeout || clearTimeout,
+      });
+      return reg.factory((name) => { if (name === 'react') return fakeReact; throw new Error(name); });
+    }
+    async function applyAndCollect(fetchImpl, opts) {
+      const ex = await loadClient(fetchImpl, opts);
+      const c = makeClientCtx();
+      let error = null;
+      try { ex.apply(c.ctx); } catch (e) { error = e; }
+      await flush();
+      return { c, error, ex };
+    }
+    const t0 = clientExports.__test || {};
+    const GROUP_SLOT = t0.GROUP_SLOT || 'settings.general.group.updates.item';
+    const FLAT_SLOT = t0.FLAT_SLOT || 'settings.general.item';
+    check('client constants name both slots and bound the probe at ~3s',
+      GROUP_SLOT === 'settings.general.group.updates.item'
+      && FLAT_SLOT === 'settings.general.item'
+      && typeof t0.CLIENT_INFO_TIMEOUT_MS === 'number'
+      && t0.CLIENT_INFO_TIMEOUT_MS >= 2500 && t0.CLIENT_INFO_TIMEOUT_MS <= 5000,
+      JSON.stringify({ GROUP_SLOT, FLAT_SLOT, timeout: t0.CLIENT_INFO_TIMEOUT_MS }));
+
+    const groupedRun = await applyAndCollect(
+      () => Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, groupedSettingsSlot: true }) }));
+    check('grouped dsh (>= 0.2.3-alpha.3): ONLY the grouped Updates slot is injected',
+      !groupedRun.error && groupedRun.c.injected.length === 1
+      && groupedRun.c.injected[0] === GROUP_SLOT && groupedRun.c.rows.length === 1
+      && groupedRun.c.rows[0].options.name === GROUP_SLOT,
+      JSON.stringify({ injected: groupedRun.c.injected, rows: groupedRun.c.rows.length, error: String(groupedRun.error || '') }));
+
+    const flatRun = await applyAndCollect(
+      () => Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, groupedSettingsSlot: false }) }));
+    check('0.2.2 and older (groupedSettingsSlot:false): ONLY the flat General slot is injected',
+      !flatRun.error && flatRun.c.injected.length === 1
+      && flatRun.c.injected[0] === FLAT_SLOT && flatRun.c.rows.length === 1
+      && flatRun.c.rows[0].options.name === FLAT_SLOT,
+      JSON.stringify({ injected: flatRun.c.injected, rows: flatRun.c.rows.length, error: String(flatRun.error || '') }));
+
+    const rejectRun = await applyAndCollect(() => Promise.reject(new Error('network down')));
+    check('a failed probe (route missing / network error / bad JSON) falls back to the flat slot',
+      !rejectRun.error && rejectRun.c.injected.length === 1 && rejectRun.c.injected[0] === FLAT_SLOT
+      && rejectRun.c.rows.length === 1,
+      JSON.stringify({ injected: rejectRun.c.injected, rows: rejectRun.c.rows.length, error: String(rejectRun.error || '') }));
+
+    const slotTimeoutRun = await applyAndCollect(
+      () => new Promise(() => { /* never settles */ }),
+      { setTimeout: (fn) => setImmediate(fn), clearTimeout: () => {} });
+    check('a probe that never answers times out into the flat slot (the row still mounts)',
+      !slotTimeoutRun.error && slotTimeoutRun.c.injected.length === 1 && slotTimeoutRun.c.injected[0] === FLAT_SLOT
+      && slotTimeoutRun.c.rows.length === 1,
+      JSON.stringify({ injected: slotTimeoutRun.c.injected, rows: slotTimeoutRun.c.rows.length, error: String(slotTimeoutRun.error || '') }));
+
+    // Disposal can arrive before the probe settles (client hot update / page
+    // teardown). The late resolve must NOT inject a row into a dead plugin.
+    let releaseProbe = null;
+    const pendingExports = await loadClient(() => new Promise((resolve) => { releaseProbe = resolve; }));
+    const pendingCtx = makeClientCtx();
+    pendingExports.apply(pendingCtx.ctx);
+    const probeStarted = typeof releaseProbe === 'function';
+    if (probeStarted) pendingCtx.effects[0](); // dispose while the probe is in flight
+    if (probeStarted) releaseProbe({ ok: true, json: () => Promise.resolve({ ok: true, groupedSettingsSlot: true }) });
+    await flush();
+    check('dispose while the probe is in flight prevents a late inject',
+      probeStarted && pendingCtx.injected.length === 0 && pendingCtx.rows.length === 0,
+      JSON.stringify({ started: probeStarted, injected: pendingCtx.injected, rows: pendingCtx.rows.length }));
+
+    check('both slots are NEVER injected in any selection case',
+      [groupedRun, flatRun, rejectRun, slotTimeoutRun].every((run) => {
+        const n = run.c.injected.length;
+        return n === 1 && !(run.c.injected.indexOf(GROUP_SLOT) !== -1 && run.c.injected.indexOf(FLAT_SLOT) !== -1);
+      }));
+    check('the same RestartRow component is registered in both slots',
+      !!groupedRun.c.rows[0] && !!flatRun.c.rows[0]
+      && String(groupedRun.c.rows[0].component) === String(flatRun.c.rows[0].component)
+      && groupedRun.c.rows[0].options.id === flatRun.c.rows[0].options.id,
+      'ids=' + JSON.stringify([groupedRun.c.rows[0] && groupedRun.c.rows[0].options.id, flatRun.c.rows[0] && flatRun.c.rows[0].options.id]));
 
     // ---- client behaviour: busy prompts, status-driven outcome ------------
     const t = clientExports.__test || {};
