@@ -259,6 +259,25 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
 3. A **`dsh_daemon_restart` tool** — also "return first, restart detached ~10 s later", and its
    description says plainly that it restarts the server hosting the current session.
 
+#### Which settings slot the row uses
+
+The row's settings slot is chosen from the running dsh version (threshold
+**0.2.3-alpha.3**):
+
+- dsh **>= 0.2.3-alpha.3**: the row appears under **Settings → General → Updates**
+  (the grouped slot `settings.general.group.updates.item`, introduced by that dsh release);
+- dsh **0.2.2 and older**: the row appears in the **un-grouped General list**
+  (the flat slot `settings.general.item`).
+
+The two slots are **never registered together**: the flat slot is still rendered in 0.3.0, so
+registering both would show two rows. Before mounting, the client asks
+`GET /dsh-daemon/client-info` once (2 s cap); a failed request, a non-2xx answer, invalid JSON
+or an unknown version **falls back to the flat slot** — it works on both 0.2.2 and 0.3.0, so
+the row may land in the un-grouped list rather than silently disappear when a slot is missing.
+
+The `/dsh-daemon/ui` control page works on **every** version and needs no client row, so it is
+unaffected by this choice.
+
 #### Request-file backstop and judgeable outcome
 
 - Before answering `202`, the route/tool writes `.daemon-restart.request` (`{nonce, port, at}`)
