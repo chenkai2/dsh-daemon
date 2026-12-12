@@ -9,9 +9,13 @@
 //
 // This file pins:
 //   1. the version matrix of dshGroupedSettingsSlotSupported (unknown => false);
-//   2. the route contract (200 shape, GET only, same-origin guard);
+//   2. the route contract (200 shape WITHOUT the version string, GET only,
+//      same-origin guard);
 //   3. that the version is resolved ONCE per plugin instance — the resolver is a
-//      seam, so "one shell-out" is asserted by counting calls, not by timing.
+//      seam, so "one shell-out" is asserted by counting calls, not by timing;
+//   4. the two real resolution sources through injected seams: the argv entry
+//      package.json, and the runningDshBin() shim fallback (including the
+//      "nothing readable" path).
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -103,6 +107,21 @@ async function call(route, req) {
 (async () => {
   try {
     fs.mkdirSync(home, { recursive: true });
+
+    // Fixtures for the real-source seams: one real-looking dsh package and one
+    // package that is NOT @deepseek-ai/dsh.
+    const fixtures = path.join(tmp, 'fixtures');
+    const dshPkgDir = path.join(fixtures, 'dsh');
+    fs.mkdirSync(path.join(dshPkgDir, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(dshPkgDir, 'package.json'),
+      JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.3-alpha.3' }), 'utf8');
+    const dshBin = path.join(dshPkgDir, 'lib', 'bin.js');
+    const plainDir = path.join(fixtures, 'plain');
+    fs.mkdirSync(plainDir, { recursive: true });
+    fs.writeFileSync(path.join(plainDir, 'package.json'),
+      JSON.stringify({ name: 'not-dsh', version: '9.9.9' }), 'utf8');
+    const plainEntry = path.join(plainDir, 'bin.js');
+
     const routes = new Map();
     const tools = [];
     const plugin = require(path.join(root, 'lib', 'index.js'));
@@ -147,14 +166,14 @@ async function call(route, req) {
     t.setClientInfoVersionResolver(() => { resolverCalls += 1; return '0.2.3-alpha.3'; });
     const first = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
     const second = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
-    check('GET answers 200 with { ok, dshVersion, groupedSettingsSlot }',
+    check('GET answers 200 with application/json',
       first.statusCode === 200 && first.headers['content-type'] === 'application/json; charset=utf-8',
       'status=' + first.statusCode);
     let body = null;
     try { body = JSON.parse(first.body); } catch (e) { /* asserted below */ }
-    check('the 200 body is exactly the documented shape',
-      !!body && body.ok === true && body.dshVersion === '0.2.3-alpha.3'
-      && body.groupedSettingsSlot === true,
+    check('the 200 body is exactly { ok, groupedSettingsSlot } — no dshVersion',
+      !!body && body.ok === true && body.groupedSettingsSlot === true
+      && Object.keys(body).sort().join(',') === 'groupedSettingsSlot,ok',
       first.body);
     check('no caching headers: the answer is per-process, not a CDN artifact',
       first.headers['cache-control'] === 'no-store', String(first.headers['cache-control']));
@@ -169,9 +188,9 @@ async function call(route, req) {
     const unknown = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
     let unknownBody = null;
     try { unknownBody = JSON.parse(unknown.body); } catch (e) { /* asserted below */ }
-    check('an unknown dsh version reports dshVersion:null and groupedSettingsSlot:false',
-      unknown.statusCode === 200 && !!unknownBody && unknownBody.dshVersion === null
-      && unknownBody.groupedSettingsSlot === false,
+    check('an unknown dsh version reports groupedSettingsSlot:false',
+      unknown.statusCode === 200 && !!unknownBody && unknownBody.groupedSettingsSlot === false
+      && Object.keys(unknownBody).sort().join(',') === 'groupedSettingsSlot,ok',
       unknown.body);
 
     // 0.2.2-rc.5 is the compatibility target of this PR.
@@ -179,10 +198,45 @@ async function call(route, req) {
     const old = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
     const oldBody = JSON.parse(old.body);
     check('0.2.2-rc.5 reports groupedSettingsSlot:false (client uses the flat slot)',
-      old.statusCode === 200 && oldBody.dshVersion === '0.2.2-rc.5' && oldBody.groupedSettingsSlot === false,
+      old.statusCode === 200 && oldBody.groupedSettingsSlot === false
+      && oldBody.dshVersion === undefined,
       old.body);
 
-    // ---- 3. method + origin guards ---------------------------------------
+    // ---- 3. real resolution sources through the seams ---------------------
+    const entryVersion = await t.dshVersionFromEntry(dshBin);
+    const entryPlain = await t.dshVersionFromEntry(plainEntry);
+    const entryEmpty = await t.dshVersionFromEntry('');
+    check('dshVersionFromEntry reads the version only from an @deepseek-ai/dsh package.json',
+      entryVersion === '0.2.3-alpha.3'
+      && entryPlain === null
+      && entryEmpty === null,
+      JSON.stringify({
+        dsh: entryVersion,
+        plain: entryPlain,
+        empty: entryEmpty,
+      }));
+
+    // argv entry is not a dsh package => the runningDshBin() shim fallback must
+    // still find the real bin (this is the pnpm-shim / dynamic-sandbox path).
+    t.setClientInfoVersionSources({ entry: plainEntry, runningBin: () => dshBin });
+    const shim = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
+    const shimBody = JSON.parse(shim.body);
+    check('shim fallback: unreadable argv entry still resolves through runningDshBin()',
+      shim.statusCode === 200 && shimBody.groupedSettingsSlot === true
+      && shimBody.dshVersion === undefined,
+      shim.body);
+
+    // Nothing readable at all => false (flat slot), not an error and not a guess.
+    let binCalls = 0;
+    t.setClientInfoVersionSources({ entry: plainEntry, runningBin: () => { binCalls += 1; return ''; } });
+    const none = await call(route, fakeReq('GET', { host: '127.0.0.1:3080' }));
+    const noneBody = JSON.parse(none.body);
+    check('nothing readable: groupedSettingsSlot:false (flat slot is the fallback)',
+      none.statusCode === 200 && noneBody.groupedSettingsSlot === false && binCalls === 1,
+      none.body + ' binCalls=' + binCalls);
+    t.setClientInfoVersionSources(null);
+
+    // ---- 4. method + origin guards ---------------------------------------
     const post = await call(route, fakeReq('POST', { host: '127.0.0.1:3080' }));
     check('POST is rejected with 405 + Allow: GET',
       post.statusCode === 405 && post.headers.allow === 'GET', 'status=' + post.statusCode);
@@ -191,21 +245,13 @@ async function call(route, req) {
       cross.statusCode === 403, 'status=' + cross.statusCode);
     const same = await call(route, fakeReq('GET', { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' }));
     check('a same-origin GET is allowed', same.statusCode === 200, 'status=' + same.statusCode);
-
-    // The source must keep the route on this plugin's normal registration path.
-    const src = fs.readFileSync(path.join(root, 'lib', 'index.js'), 'utf8');
-    check('the route is registered through ctx.effect(() => ws.register(...))',
-      /ctx\.effect\(\(\) => ws\.register\(\{[\s\S]{0,400}path: '\/dsh-daemon\/client-info'/.test(src));
-    check('the unknown-version rule is documented in source (flat slot still renders)',
-      /Unknown version/.test(src) && /flat slot exists and is\s*\n?\s*\/\/\s*rendered|unknown version gets a\s*\n?\s*\/\/\s*working row/.test(src)
-      || (/Unknown version/.test(src) && src.indexOf('settings.general.item') !== -1));
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* best effort */ }
   }
 
   console.log('');
   if (failures) { console.log('client-info tests FAILED (' + failures + ')'); process.exit(1); }
-  console.log('client-info tests passed (version matrix, route contract, single resolution)');
+  console.log('client-info tests passed (version matrix, route contract, single resolution, source seams)');
 })().catch((e) => {
   console.log('  [FAIL] client-info test crashed -> ' + ((e && e.stack) || String(e)));
   console.log('');

@@ -371,11 +371,11 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
     const t0 = clientExports.__test || {};
     const GROUP_SLOT = t0.GROUP_SLOT || 'settings.general.group.updates.item';
     const FLAT_SLOT = t0.FLAT_SLOT || 'settings.general.item';
-    check('client constants name both slots and bound the probe at ~2s',
+    check('client constants name both slots and bound the probe at ~3s',
       GROUP_SLOT === 'settings.general.group.updates.item'
       && FLAT_SLOT === 'settings.general.item'
       && typeof t0.CLIENT_INFO_TIMEOUT_MS === 'number'
-      && t0.CLIENT_INFO_TIMEOUT_MS > 500 && t0.CLIENT_INFO_TIMEOUT_MS <= 5000,
+      && t0.CLIENT_INFO_TIMEOUT_MS >= 2500 && t0.CLIENT_INFO_TIMEOUT_MS <= 5000,
       JSON.stringify({ GROUP_SLOT, FLAT_SLOT, timeout: t0.CLIENT_INFO_TIMEOUT_MS }));
 
     const groupedRun = await applyAndCollect(
@@ -407,6 +407,20 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       !slotTimeoutRun.error && slotTimeoutRun.c.injected.length === 1 && slotTimeoutRun.c.injected[0] === FLAT_SLOT
       && slotTimeoutRun.c.rows.length === 1,
       JSON.stringify({ injected: slotTimeoutRun.c.injected, rows: slotTimeoutRun.c.rows.length, error: String(slotTimeoutRun.error || '') }));
+
+    // Disposal can arrive before the probe settles (client hot update / page
+    // teardown). The late resolve must NOT inject a row into a dead plugin.
+    let releaseProbe = null;
+    const pendingExports = await loadClient(() => new Promise((resolve) => { releaseProbe = resolve; }));
+    const pendingCtx = makeClientCtx();
+    pendingExports.apply(pendingCtx.ctx);
+    const probeStarted = typeof releaseProbe === 'function';
+    if (probeStarted) pendingCtx.effects[0](); // dispose while the probe is in flight
+    if (probeStarted) releaseProbe({ ok: true, json: () => Promise.resolve({ ok: true, groupedSettingsSlot: true }) });
+    await flush();
+    check('dispose while the probe is in flight prevents a late inject',
+      probeStarted && pendingCtx.injected.length === 0 && pendingCtx.rows.length === 0,
+      JSON.stringify({ started: probeStarted, injected: pendingCtx.injected, rows: pendingCtx.rows.length }));
 
     check('both slots are NEVER injected in any selection case',
       [groupedRun, flatRun, rejectRun, slotTimeoutRun].every((run) => {
@@ -524,7 +538,7 @@ function waitForRecord(nonce, ms) { return waitFor(() => !!recordFor(nonce), ms)
       JSON.stringify({ done: failedRun.done.slice(0, 3), error: failedRun.error }));
     const timeoutRun = await runStatusWatch(['requested'], { timeoutMs: 2500 });
     check('status flow: a stuck request times out instead of guessing',
-      !slotTimeoutRun.error && timeoutRun.done[0] === 'timeout',
+      !timeoutRun.error && timeoutRun.done[0] === 'timeout',
       JSON.stringify({ done: timeoutRun.done.slice(0, 3), at: timeoutRun.at, error: timeoutRun.error }));
 
     check('the outcome plan reports skipped (fresh generation) without reloading',
