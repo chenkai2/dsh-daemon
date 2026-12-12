@@ -61,6 +61,38 @@ function starts() {
 }
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; } }
 
+// Wait for the status record to reach `phase === 'settled'` for THIS nonce and
+// return the record that satisfied it; null means the bounded wait expired.
+//
+// NEVER replace a call with a synchronous `phase === 'settled'` read. The
+// watchdog writes the rungs at two different moments:
+//
+//   logRestartResult():  `[restart] done: healthy ...`  + record.healthy
+//   printWebSeedResult() -> markRestartSettled():
+//                        record.settled — only after awaiting the auth token,
+//                        bounded by AUTH_WAIT_MS
+//
+// So "the restart is done" and "the record is settled" are NOT the same moment,
+// and asserting the phase right after the done line races the design: it passes
+// only while the fake web answers its token line instantly, and it went red at
+// `phase:"healthy"` in a real `--jobs 3` run. Every settled wait in this file
+// goes through here so another copy of that race cannot be written by accident.
+async function awaitSettled(label, nonce, ms = 15000) {
+  let seen = null;
+  const ok = await waitFor(() => {
+    const s = readJson(statusFile);
+    if (!s || s.nonce !== nonce || s.phase !== 'settled') return false;
+    seen = s;
+    return true;
+  }, ms);
+  if (!ok) {
+    console.log('  [wait] ' + label + ': no settled record for nonce=' + nonce + ' within ' + ms
+      + 'ms; status=' + JSON.stringify(readJson(statusFile)));
+    return null;
+  }
+  return seen;
+}
+
 // ---- sandbox: fake dsh web -------------------------------------------------
 fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
 fs.mkdirSync(binDir, { recursive: true });
@@ -250,8 +282,8 @@ function reap() {
       + ' \\(gen \\d+\\) trigger=request-file nonce=req1').test(logText()), 20000);
     check('the judgeable result line names this restart', done1, logText().slice(-400));
     check('the request file is consumed BEFORE the tick finishes', !fs.existsSync(requestFile));
-    const st1 = await waitFor(() => { const s = readJson(statusFile); return !!s && s.nonce === 'req1' && s.phase === 'settled'; }, 20000);
-    check('status is settled for nonce req1 and carries the new generation', st1
+    const st1 = await awaitSettled('req1', 'req1', 20000);
+    check('status is settled for nonce req1 and carries the new generation', !!st1
       && Number((readJson(statusFile) || {}).gen) > 0, JSON.stringify(readJson(statusFile)));
     check('exactly one new web generation was started', starts() === before + 1, before + ' -> ' + starts());
     const startsAfterReq1 = starts();
@@ -272,9 +304,23 @@ function reap() {
       && new RegExp('\\[restart\\] done: healthy on 127\\.0\\.0\\.1:' + PORT
         + ' \\(gen \\d+\\) trigger=request-file nonce=req2').test(logText()), 25000);
     check('a dead-owner lock is reclaimed and the request restarts exactly once', done2, logText().slice(-600));
-    check('the killed-spawn request is gone and its status is settled', !fs.existsSync(requestFile)
-      && (readJson(statusFile) || {}).nonce === 'req2' && (readJson(statusFile) || {}).phase === 'settled',
-      JSON.stringify(readJson(statusFile)));
+    // The CORE invariants of "consumed exactly once" stay synchronous and must
+    // NOT be waited away: the request file is already gone when the done line
+    // lands, and the record carries THIS nonce. Only the phase is a different
+    // question. The ordering is `done: healthy` -> record.healthy -> auth wait
+    // -> settled, so a synchronous `phase === 'settled'` read here races the
+    // design (that is the line that flaked); it gets a bounded wait instead —
+    // the same 15s `held1` uses — and must not be "simplified" back.
+    const req2Consumed = !fs.existsSync(requestFile) && (readJson(statusFile) || {}).nonce === 'req2';
+    const req2Settled = await awaitSettled('req2', 'req2', 15000);
+    // Re-read after the wait: those 15s are exactly where a SECOND consumption
+    // would land. The `starts()` check below is the primary guard; repeating the
+    // consumed-by-this-nonce check keeps both sides of the wait honest.
+    const req2StillConsumed = !fs.existsSync(requestFile) && (readJson(statusFile) || {}).nonce === 'req2';
+    check('the killed-spawn request is gone and its status is settled',
+      req2Consumed && req2StillConsumed && !!req2Settled,
+      'consumed=' + req2Consumed + ' stillConsumed=' + req2StillConsumed + ' settled=' + !!req2Settled
+      + ' starts=' + before2 + '->' + starts() + ' status=' + JSON.stringify(readJson(statusFile)));
     check('exactly one generation for req2 (no loop)', starts() === before2 + 1, before2 + ' -> ' + starts());
     const startsAfterReq2 = starts();
     await sleep(3500);
@@ -359,7 +405,7 @@ function reap() {
     // bounded wait, and the failure prints the record that was actually seen.
     const heldConsumedOnce = heldDone && starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
       && (readJson(statusFile) || {}).nonce === 'held1';
-    const heldSettled = await waitFor(() => (readJson(statusFile) || {}).phase === 'settled', 15000);
+    const heldSettledRecord = await awaitSettled('held1', 'held1', 15000);
     // Re-read AFTER the wait. `heldConsumedOnce` is a boolean frozen before a
     // 15s window, and that window is exactly where a SECOND consumption would
     // happen (a duplicate tick launching a second web) — asserting only the
@@ -368,8 +414,8 @@ function reap() {
     const heldStillOnce = starts() === beforeHeld + 1 && !fs.existsSync(requestFile)
       && (readJson(statusFile) || {}).nonce === 'held1';
     check('after the lock is released the same request is consumed exactly once',
-      heldConsumedOnce && heldStillOnce && heldSettled,
-      'consumedOnce=' + heldConsumedOnce + ' stillOnce=' + heldStillOnce + ' settled=' + heldSettled
+      heldConsumedOnce && heldStillOnce && !!heldSettledRecord,
+      'consumedOnce=' + heldConsumedOnce + ' stillOnce=' + heldStillOnce + ' settled=' + !!heldSettledRecord
       + ' starts=' + beforeHeld + '->' + starts()
       + ' status=' + JSON.stringify(readJson(statusFile)));
 
@@ -392,7 +438,7 @@ function reap() {
     fs.writeFileSync(tokenDelayFile, '3000', 'utf8');
     armRestart('settle1');
     const sawHealthy1 = await waitFor(() => phaseIs('settle1', 'healthy'), 25000);
-    const sawSettled1 = await waitFor(() => phaseIs('settle1', 'settled'), 25000);
+    const sawSettled1 = !!(await awaitSettled('settle1', 'settle1', 25000));
     check('status climbs healthy -> settled when this generation\'s auth token appears',
       sawHealthy1 && sawSettled1 && Number((readJson(statusFile) || {}).gen) > 0
       && (readJson(statusFile) || {}).settledBy === 'token',
@@ -406,7 +452,7 @@ function reap() {
     armRestart('settle2');
     const sawHealthy2 = await waitFor(() => phaseIs('settle2', 'healthy'), 25000);
     const healthyAt2 = Date.now();
-    const sawSettled2 = await waitFor(() => phaseIs('settle2', 'settled'), 25000);
+    const sawSettled2 = !!(await awaitSettled('settle2', 'settle2', 25000));
     const waitedMs2 = Date.now() - healthyAt2;
     check('without a token the record settles as settledBy=timeout after the bounded auth wait',
       sawHealthy2 && sawSettled2 && waitedMs2 >= 3000 && waitedMs2 <= 15000
