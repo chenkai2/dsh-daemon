@@ -348,7 +348,7 @@ daemon/
 ├── .daemon-restart.request.consuming.<nonce>.<ts>  # 已被抢占的请求（消费后即删；异常残留 120 秒后清理）
 ├── .dsh-watchdog.pid      # watchdog PID
 ├── .dsh-web.pid           # 托管 web 服务 PID
-├── .daemon-update.lock    # 更新进行中锁（并发保护）
+├── .daemon-update.lock    # 更新进行中锁 `<pid>:<epoch-ms>`（并发保护；owner 已死或内容不可解析且超过 60 分钟 → 下次检查自动回收）
 ├── .daemon-update-pending # 已下载待重启生效的更新
 ├── .daemon-update-check.json  # 最近一次更新检查结果（状态显示用）
 ├── dsh-watchdog.vbs       # Windows：隐藏的 wscript 启动器
@@ -369,6 +369,14 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 - **更新模式**（`DSH_DAEMON_UPDATE_MODE`）：
   - `restart`（默认）：下载完成后，watchdog 每 30 秒轮询插件的 `/dsh-daemon/activity` 端点（进行中的回合 + 后台任务），仅在安静窗口后重启 `dsh web`——进行中的对话或任务会推迟重启直到结束。端点不可达（插件未挂载）时，仍会在 `DSH_DAEMON_DEFER_MAX` 之后重启。完全无人值守。
   - `download`：新包安装到 profile 并写入待生效标记；下次自然重启 `dsh web` 时生效。绝不中断任何会话，把"何时生效"的控制权留给用户。
+- **更新锁（v0.1.40 起）**：`.daemon-update.lock` 内容为 `<pid>:<epoch-ms>`。检查进行更新时先按顺序判定，不再只看文件是否存在：
+  1. payload 可解析且 owner pid **已不在** → 立即回收（日志 `[update] reclaimed stale lock (pid N is gone)`），继续更新；
+  2. payload 不可解析且 mtime 超过 **60 分钟**（TTL 故意放宽：慢网络下的 `pnpm install` 可能跑很久）→ 回收后继续；
+  3. owner 仍活着且锁未过期 → 保持 `locked`，并在 `status` / 更新输出里显示 `owner PID N, held Ns`；
+  4. owner 活着但已过期 → **仍保持 locked 并记录年龄**（无法证明它不是一次真正缓慢的更新，安全侧优先）。
+
+  `finally` 释放前会比对文件里的 token（`<pid>:<启动时间>`），**绝不删除别人的锁**。因此 SIGKILL、休眠/关机、CLI 被 180 秒预算杀掉等场景留下的锁会在下一次检查自动回收，不必再手工 `rm ~/.dsh/daemon/.daemon-update.lock`。
+- **Windows 下的 pnpm（v0.1.40 起）**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，而 `cmd.exe` 不会执行 `.ps1`（交给文件关联 ⇒ 记事本），更新从未开始。现在安装期优先取同目录 `pnpm.cmd`，取不到则记录 `powershell:` 标记；运行期用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <pnpm.ps1>` 显式执行，`.cmd`/`.bat` 走 `cmd.exe /d /s /c` 并对路径加引号（`C:\Program Files\...`）。**任何分支都不再使用 `shell: true`**。pnpm 子进程有总超时（默认 30 分钟），超时 kill 进程树、记 `error` 并释放锁。
 - **失败安全**：registry 不可达、pnpm 失败或更新后版本不一致只会写日志行与检查状态；旧包保持安装（pnpm store 保留旧版本，`dsh plugin --profile web add @chenkai114/dsh-daemon@<旧版>` 可回滚）。
 
 配置在 `dsh_daemon_install`/`reinstall` 时捕获并嵌入生成的 watchdog 脚本：
@@ -381,6 +389,7 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 | `DSH_DAEMON_QUIET_WINDOW` | `5m` | restart 模式重启前所需的安静时间 |
 | `DSH_DAEMON_DEFER_MAX` | `15m` | 活动端点不可达时最多等待多久再重启 |
 | `DSH_DAEMON_NPM_REGISTRY` | `https://registry.npmjs.org` | 检查与 pnpm 更新所用的 registry |
+| `DSH_DAEMON_PNPM_TIMEOUT_MS` | `30m` | 单次 pnpm 更新的总超时（毫秒）；超时 kill 整个进程树、状态记 `error` 并释放更新锁。主要给测试/极端慢网络调参 |
 | `DSH_DAEMON_PROFILE` | `web` | 存放插件的 profile 目录 |
 | `DSH_DAEMON_HEALTH_INTERVAL` | `10s` | watchdog 循环的健康检查间隔（`ms`/`s`/`m`；宽限期外连续 3 次失败触发重启，默认 tick 下约 30 秒） |
 | `DSH_DAEMON_STARTUP_GRACE` | `5m` | `dsh web` 启动宽限期（`ms`/`s`/`m`）：这段时间内的健康检查失败不计入重启阈值，也不会杀进程。插件多、机器冷启动慢时保持默认；确定自己的 `dsh web` 十几秒就能起来时可以调小（如 `90s`）以更快发现真正的卡死 |
@@ -429,9 +438,10 @@ node test/logs-command.test.js                  # 10s tick 默认值 + dsh-daemo
 node test/restart-loop.test.js                  # 收养未托管实例 + 慢 /health 不再误杀
 node test/home-env-preference.test.js           # 受管 shell 丢 DSH_HOME 时 home 仍取进程 env
 node test/update-gate.test.js                   # dsh 兼容区间门禁 + 更新失败分类
+node test/update-lock.test.js                   # 陈旧更新锁回收（死 pid / 坏内容+老 mtime / 活 owner 诊断）+ owner 校验释放 + pnpm 子进程超时
 node test/dsh-discovery-fallback.test.js        # 用户前缀安装的 dsh 回退 + 请求 body 覆盖
 node test/node-path-stability.test.js           # Homebrew Cellar node → 稳定符号链接 / CLI 目标
-node test/pnpm-resolution.test.js               # pnpm/corepack 解析 + PATH + no-package-manager
+node test/pnpm-resolution.test.js               # pnpm/corepack 解析 + Windows .ps1/.cmd 执行向量 + PATH + no-package-manager
 node test/config-persistence.test.js            # config.json 优先级 / 升级重生成不回退 / 开关不落盘
 node test/stop-marker.test.js                   # stop 标记跨 reinstall 保留，start/uninstall 才清
 node test/registration-drift-linux.test.js      # Linux ExecStart node-gone drift + 空格路径 + PATH 提示
