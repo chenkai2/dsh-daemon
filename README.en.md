@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.39 | **0.1.x and 0.2.x** | **The web restart row now appears on older dsh**: the settings slot is chosen by dsh version — `>= 0.2.3-alpha.3` keeps the grouped **Settings -> General -> Updates** entry (unchanged), while `<= 0.2.2` (including `0.2.2-rc.5`) goes into the un-grouped General list; an unreadable version also falls back to the un-grouped list, so at least one row is always visible. The two slots can **never** both mount (no duplicate row). New authenticated route `GET /dsh-daemon/client-info` (boolean only, no version exposure). Also fixes a test assertion that had been latent since 0.1.30: `req2` in `restart-request` demanded `settled` synchronously right after `done: healthy`, which made the publish gate flaky under concurrency (0.1.38 fixed only its sibling `held1`) |
 | 0.1.38 | **0.1.x and 0.2.x** | **Test infra and the publish pipeline only — no runtime change**: (1) `pluginless-health` is split into 5 independent files by observation window (G/H/I/J/M), so a failure names **which window** broke; (2) the test runner gains `--jobs N` (one child process per file, per-file buffered output, anchor waits scaled with concurrency) and `publish.yml` moves to `--jobs 3` per the acceptance gate => the release suite drops from **9m31s to 3m41s**, measured at **3m26s** on the real 2-vCPU CI runner; (3) two pre-existing flakes that concurrency exposed are fixed (`restart-request`'s `settled` assertion was racing the design; the slowest-N fixtures 500/250ms could reorder under load) |
 | 0.1.37 | **0.1.x and 0.2.x** | Two follow-ups: ① **the restart status never regresses** — every write re-reads and merges under a short cross-process lock, the phase is monotonic (`requested < consumed < healthy < settled`, terminal states absorbing), and `recordSpawnResult` sends a phase-less patch ⇒ no more "the restart succeeded but the page waited 8 minutes and reported a timeout"; deployments without `node:fs` write the spawn diagnostic to the sidecar `.daemon-restart.spawn` (never touching the status file); a lock is only released after comparing `<ms>:<pid>:<rand>`, so a stalled holder never deletes someone else's lock; if the status cannot be written the route answers `503` instead of a fake `202`, and `409` now carries `superseded` so "outcome unknown" degrades to a reload instead of a dead end. ② **Per-file timeout budgets** for the suite: `pluginless-health` gets 25 minutes, everything else 15; `TIMEOUT` is no longer lumped with `FAIL` nor listed under `failing files`, and the summary prints a `RESULT:` verdict plus `slowest N`; `--timeout`/`--budget` are refused under CI and a typo now exits 2 instead of silently doing nothing |
 | 0.1.36 | **0.1.x and 0.2.x** | Fixes all five macOS-hardening items of issue #13: ① `discover()` fallbacks (request body / process env `DSH_DAEMON_DSH_BIN`, `~/.local/bin/dsh`, **the running dsh**, `~/.local/lib`, `dirname(execPath)/../lib`, `npm root -g`) and the silent catches now log; ② Homebrew `Cellar/node/<ver>` is replaced by the stable `<prefix>/bin/node`, the CLI no longer lands in Cellar, and a dead `ProgramArguments[0]` counts as registration drift and self-heals; ③ pnpm is resolved to an absolute path at install time (with a `corepack pnpm` fallback) and `PATH` is written into the plist/unit; no package manager records `no-package-manager` once; ④ install settings persist to `<dshHome>/daemon/config.json` (resolved booleans/ms) and the upgrade regenerate merges `override > env > config.json > default`, so `download` no longer silently reverts to `restart`; ⑤ reinstall no longer clears `.daemon-stopped` — only `start` and `uninstall` do. **Existing installs need `dsh_daemon_reinstall` to get the new plist PATH/node and config.json**；it also adds issue #11's **restart entry in the web GUI**: a "Restart DSH web" row in settings, a bookmarkable `/dsh-daemon/ui` control page, `POST /dsh-daemon/restart` (`auth: required` + strict same-origin, answers 202 first and lets the watchdog restart detached) and a `dsh_daemon_restart` tool; **this is the last time you need a terminal to restart**. |
@@ -714,6 +715,38 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.39 — the restart row reaches older dsh (0.2.2 and earlier)
+
+**Context**: the settings row only showed up on dsh `>= 0.2.3-alpha.3`, because it registers into the grouped slot
+`settings.general.group.updates.item`, which that release introduced; `0.2.2` and earlier only have the flat
+`settings.general.item`. `ctx.slots.inject` does **not** throw for a slot that does not exist (it simply never
+fires), so older dsh showed **no row and no error at all**.
+
+1. **Slot chosen by version**: `lib/index.js` gains `DSH_GROUPED_SETTINGS_MIN = '0.2.3-alpha.3'` and
+   `dshGroupedSettingsSlotSupported()` (reusing `versionGte`, prerelease-aware). The version is read from
+   `process.argv[1]` walking up to `@deepseek-ai/dsh/package.json` (shim fallback only when that fails),
+   resolved **once per plugin instance** and pre-warmed in `apply()` — never spawned per request.
+2. **Three-state client**: probes `GET /dsh-daemon/client-info` (3 s cap, same-origin, `no-store`); only
+   `groupedSettingsSlot === true` uses the grouped slot; **non-2xx / timeout / bad JSON / no fetch all fall back
+   to the flat list**. Exactly **one** slot is injected: the `mountedSlot` latch is set synchronously,
+   `ctx.effect` cancels a pending inject on disposal, and dsh's own duplicate-id throw is the last line of defence
+   => **never two rows**.
+3. **Unknown version => flat list**: the flat slot exists and renders in both `0.2.2` and `0.3.0`, so "cannot tell"
+   still yields a visible row (possibly in the un-grouped list) instead of none.
+4. **The version is not echoed back**: `client-info` returns only `{ ok, groupedSettingsSlot }` — the client needs a
+   boolean, and the version would just be extra fingerprinting surface.
+5. **Latent timing assertion fixed**: `req2` in `test/restart-request.test.js` demanded `phase === 'settled'`
+   **synchronously** after `done: healthy`, but `settled` is written later, after the auth wait. It passed serially
+   only because the fake web answers the token instantly, and went red under `--jobs 3` (0.1.38 fixed its sibling
+   `held1`; this one came from an earlier commit). Same split as `held1`: the core invariant stays synchronous,
+   only the phase gets a bounded wait; the correct call sites now share one `awaitSettled` helper.
+
+**Upgrade action**: `dsh_daemon_reinstall` is **not** needed (no plist/unit/CLI change). To see the row, **restart
+dsh web once** so the client half loads. `http://127.0.0.1:3080/dsh-daemon/ui` works on every version regardless.
+
+**Known residual risk**: upgrading dsh **without restarting**, combined with a plugin hot reload, can read the new
+on-disk version while running in the old process and pick a slot that process does not have => **no row on that
+page**; a restart restores it. `/dsh-daemon/ui` is unaffected.
 ### v0.1.38 — faster release suite (test infra and pipeline only, no runtime change)
 
 **Context**: after 0.1.36 the suite grew from 12 files to 26 steps, with `pluginless-health` alone taking **5m57s**
