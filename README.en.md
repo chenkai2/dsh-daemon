@@ -509,6 +509,26 @@ into the generated watchdog script:
 
 ---
 
+## Troubleshooting
+
+Start by locating **which layer broke** (host plugin / client half / service registration), then follow the
+symptom-first guide. Full instructions live in **[docs/troubleshooting.md](docs/troubleshooting.md)** (Chinese).
+
+```bash
+dsh-daemon status                                                 # version / watchdog / health
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   # 401/200 = route exists, 404 = not registered
+```
+
+Quick index:
+
+| Symptom | Section |
+|---|---|
+| No "Restart DSH web" row in Settings | §1 (older dsh has a different settings slot; upgrade without restart; the one known "no row" case) |
+| `status` shows stale `Local / Latest` | §2 (those lines come from a cached check record) |
+| `another update is in progress` with nothing running | §3 (stale update lock; self-healing since 0.1.40) |
+| Windows `update --apply` opens `pnpm.ps1` in Notepad | §4 (`.ps1` + `shell:true`; fixed in 0.1.40) |
+| `Watchdog: not yet started` | §5 (`dsh-daemon reinstall`) |
+
 ## Verification
 
 All of the following were verified end-to-end against the real plugin code:

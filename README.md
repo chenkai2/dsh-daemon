@@ -417,6 +417,27 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
 
 ---
 
+## 排查（Troubleshooting）
+
+出问题时**先按症状定位到哪一层**（host 插件 / 客户端半边 / 服务注册），再照处置做：
+
+```bash
+dsh-daemon status                                                 # 版本 / watchdog / 健康
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   # 401/200=路由在，404=没注册
+```
+
+常见症状与完整处置见 **[docs/troubleshooting.md](docs/troubleshooting.md)**：
+
+| 症状 | 去哪一节 |
+|---|---|
+| 设置页里看不到「重启 DSH web」 | §1（旧 dsh 的槽位差异 / 升级后未重启 / 已知「无行」组合） |
+| `status` 的 `Local / Latest` 是旧值 | §2（那三行读的是缓存，watchdog 不跑就不刷新） |
+| 一直报 `another update is in progress` | §3（陈旧更新锁；0.1.40 起自动回收） |
+| Windows 上 `update --apply` 弹出记事本打开 `pnpm.ps1` | §4（`.ps1` + `shell:true`；0.1.40 起改用 `.cmd` / `powershell -File`） |
+| `Watchdog: ⏳ not yet started` | §5（重新注册：`dsh-daemon reinstall`） |
+
+提 issue 前请附上 [§6](docs/troubleshooting.md#6-提交问题前请附上这些诊断信息) 列出的诊断输出。
+
 ## 验证记录
 
 以下全部针对真实插件代码端到端验证过：
