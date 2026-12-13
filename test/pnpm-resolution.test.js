@@ -106,6 +106,87 @@ function makeCtx() {
     check('Windows 候选带 .cmd 后缀',
       (await t.resolvePnpmBin({ nodePath: 'C:/node/bin/node.exe', home, win: true, exists: existsOne('C:/node/bin/pnpm.cmd'), which: async () => '' })) === 'C:/node/bin/pnpm.cmd');
 
+    // ---- Windows: a PowerShell shim is NOT an executable ------------------
+    // Real report: `where pnpm` answered pnpm.ps1, the installer baked it, and
+    // cmd.exe /c handed it to the file association => Notepad opened and the
+    // update never ran. The resolver must prefer the sibling .cmd and, when
+    // there is none, mark the script for an explicit powershell.exe -File run.
+    const PS1 = 'C:/Users/x/AppData/Roaming/npm/pnpm.ps1';
+    const PS1_CMD = 'C:/Users/x/AppData/Roaming/npm/pnpm.cmd';
+    // Pre-fix the new helpers do not exist; guard so every assertion reports
+    // [FAIL] instead of aborting the file with a TypeError.
+    const fn = (name) => (typeof t[name] === 'function' ? t[name] : null);
+    check('Windows: which(pnpm) 返回 .ps1 且同目录有 .cmd => 取 .cmd',
+      (await t.resolvePnpmBin({ nodePath: 'C:/node/bin/node.exe', home, win: true,
+        exists: existsOne(PS1_CMD), which: async (n) => n === 'pnpm' ? PS1 : '' })) === PS1_CMD);
+    check('Windows: which(pnpm) 返回 .ps1 且没有 .cmd => powershell: 标记（绝不返回裸 .ps1）',
+      (await t.resolvePnpmBin({ nodePath: 'C:/node/bin/node.exe', home, win: true,
+        exists: async () => false, which: async (n) => n === 'pnpm' ? PS1 : '' })) === t.PNPM_POWERSHELL_PREFIX + PS1);
+    check('Windows: normalizePnpmCandidate 对 .CMD 原样通过（不误伤）',
+      (fn('normalizePnpmCandidate') ? await t.normalizePnpmCandidate('C:/nodejs/pnpm.CMD', { win: true, exists: async () => false }) : null) === 'C:/nodejs/pnpm.CMD');
+    check('Windows: 无扩展名路径优先同目录 .cmd/.exe',
+      (fn('normalizePnpmCandidate') ? await t.normalizePnpmCandidate('C:/nodejs/pnpm', { win: true, exists: existsOne('C:/nodejs/pnpm.cmd') }) : null) === 'C:/nodejs/pnpm.cmd');
+    check('POSIX 不受影响（.ps1 只是普通文件名）',
+      (fn('normalizePnpmCandidate') ? await t.normalizePnpmCandidate('/usr/local/bin/pnpm', { win: false, exists: async () => false }) : null) === '/usr/local/bin/pnpm');
+
+    // ---- runtime pnpmBinPathCore: baked .ps1 rewrite + corepack -----------
+    const core = (pnpmBin, existing, onPath) => {
+      const logs = [];
+      if (!fn('pnpmBinPathCore')) return { got: null, logs: logs };
+      const got = t.pnpmBinPathCore({
+        win: true,
+        pnpmBin: pnpmBin,
+        psPrefix: t.PNPM_POWERSHELL_PREFIX,
+        candidates: [],
+        isExecutable: (f) => existing.indexOf(f) !== -1,
+        findOnPath: (n) => (onPath && onPath[n]) || '',
+        log: (m) => logs.push(m),
+      });
+      return { got: got, logs: logs };
+    };
+    const spawnSpec = fn('pnpmSpawnSpec') || (() => ({ args: [] }));
+    const bakedCmd = core(PS1, [PS1, PS1_CMD], {});
+    check('运行时：老版本烘焙的 .ps1 改写成同目录 .cmd', bakedCmd.got && bakedCmd.got.cmd === PS1_CMD && bakedCmd.got.kind === 'cmd',
+      JSON.stringify(bakedCmd.got));
+    check('运行时：改写会记一行 baked pnpm is a PowerShell script', bakedCmd.logs.join(' | ').indexOf('[update] baked pnpm is a PowerShell script; using ' + PS1_CMD) !== -1,
+      bakedCmd.logs.join(' | '));
+    const bakedPs = core(PS1, [PS1], {});
+    check('运行时：烘焙的 .ps1 无 .cmd => kind=ps1（powershell -File）', bakedPs.got && bakedPs.got.kind === 'ps1' && bakedPs.got.script === PS1,
+      JSON.stringify(bakedPs.got));
+    check('运行时：ps1 分支日志写明 powershell.exe -File', bakedPs.logs.join(' | ').indexOf('powershell.exe -File ' + PS1) !== -1,
+      bakedPs.logs.join(' | '));
+    const marked = core(t.PNPM_POWERSHELL_PREFIX + PS1, [PS1], {});
+    check('运行时：powershell: 标记同样进入 ps1 分支', marked.got && marked.got.kind === 'ps1',
+      JSON.stringify(marked.got));
+    const missing = core('C:/gone/pnpm.cmd', [], { pnpm: 'C:/path/pnpm.cmd' });
+    check('运行时：烘焙路径不存在时回退到 PATH 扫描', missing.got && missing.got.cmd === 'C:/path/pnpm.cmd',
+      JSON.stringify(missing.got));
+    const viaCore = core('', [], { corepack: 'C:/nodejs/corepack.cmd' });
+    check('运行时：只有 corepack 时 viaCorepack=true', viaCore.got && viaCore.got.viaCorepack === true,
+      JSON.stringify(viaCore.got));
+
+    // ---- argv construction: never shell:true, quote paths with spaces -----
+    const args = ['update', '@chenkai114/dsh-daemon@0.1.40', '--registry', 'https://registry.npmjs.org'];
+    const specPs = spawnSpec({ cmd: PS1, script: PS1, kind: 'ps1' }, args, true);
+    check('argv(.ps1): powershell.exe -NoProfile -ExecutionPolicy Bypass -File',
+      specPs.file === 'powershell.exe' && specPs.args &&
+      specPs.args.slice(0, 5).join(' ') === '-NoProfile -ExecutionPolicy Bypass -File ' + PS1 &&
+      specPs.args.slice(5).join(' ') === args.join(' '), JSON.stringify(specPs));
+    check('argv(.ps1): shell=false（旧实现是 shell:true + .ps1 => 记事本）', specPs.shell === false);
+    check('argv(.cmd): 走 cmd.exe /d /s /c，路径与整体都加引号',
+      (function () {
+        const s = spawnSpec({ cmd: 'C:/Program Files/nodejs/pnpm.CMD', kind: 'cmd' }, args, true);
+        // ComSpec may be set on Windows; the basename is what matters.
+        return String(s.file).toLowerCase().endsWith('cmd.exe') && s.shell === false && s.verbatim === true &&
+          s.args[0] === '/d' && s.args[1] === '/s' && s.args[2] === '/c' &&
+          s.args[3].indexOf('""C:/Program Files/nodejs/pnpm.CMD" "update"') === 0 &&
+          s.args[3].endsWith('""');
+      })(), JSON.stringify(spawnSpec({ cmd: 'C:/Program Files/nodejs/pnpm.CMD', kind: 'cmd' }, args, true)));
+    const specExe = spawnSpec({ cmd: 'C:/nodejs/pnpm.exe', kind: 'exe' }, args, true);
+    check('argv(.exe): 直接执行，shell=false', specExe.file === 'C:/nodejs/pnpm.exe' && specExe.shell === false && specExe.args.length === args.length);
+    const specPosix = spawnSpec({ cmd: '/usr/local/bin/pnpm', kind: 'native' }, args, false);
+    check('argv(POSIX): 直接执行，shell=false', specPosix.file === '/usr/local/bin/pnpm' && specPosix.shell === false);
+
     // ---- service PATH ----------------------------------------------------
     const svcPath = t.servicePath(CELLAR, home);
     const parts = svcPath.split(':');
@@ -144,6 +225,27 @@ function makeCtx() {
       /if \(!logged\) \{[\s\S]*?FS\.writeFileSync\(NO_PM_STATE/.test(script));
     check('不再裸 spawn pnpm（旧实现 return { cmd: \'pnpm\' } 的回归守卫）',
       script.indexOf("return { cmd: 'pnpm', shell: win }") === -1);
+    // Windows: the generated artifact must carry the SAME vector builder the
+    // unit tests above exercise. A `.ps1` must never reach cmd.exe, and the
+    // child must always be spawned with shell:false.
+    check('生成脚本内联 pnpmSpawnSpec / pnpmBinPathCore',
+      script.indexOf('function pnpmSpawnSpec(') !== -1 && script.indexOf('function pnpmBinPathCore(') !== -1);
+    check('生成脚本的 pnpm 子进程 shell 恒为 false（不再 shell: win）',
+      script.indexOf('shell: spec.shell') !== -1 &&
+      script.indexOf('shell: bin.shell') === -1 &&
+      script.indexOf('shell: win, viaCorepack') === -1);
+    check('生成脚本对 .ps1 走 powershell.exe -File',
+      script.indexOf("'-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'") !== -1);
+    check('生成脚本对 .cmd 走 cmd.exe /d /s /c + 引号',
+      script.indexOf("args: ['/d', '/s', '/c'") !== -1 &&
+      script.indexOf("'cmd.exe'") !== -1 &&
+      script.indexOf("'\"' + line + '\"'") !== -1);
+    check('生成脚本对 pnpm 子进程有总超时并 kill 进程树',
+      script.indexOf('UPDATE_PNPM_TIMEOUT_MS') !== -1 &&
+      script.indexOf('function killChildTree(') !== -1 &&
+      script.indexOf('process.kill(-child.pid') !== -1);
+    check('生成脚本把「烘焙的是 .ps1」写进日志（不默默使用）',
+      script.indexOf('[update] baked pnpm is a PowerShell script; using ') !== -1);
     // For real: no npm fallback anywhere in the update path. The previous
     // `indexOf("'install'") === -1 || …` form was vacuously true when the
     // script had no 'install' string at all, so it tested nothing.
