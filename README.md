@@ -427,7 +427,7 @@ dsh-daemon status                                                 # 版本 / wat
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   # 401/200=路由在，404=没注册
 ```
 
-常见症状与完整处置见 **[docs/troubleshooting.md](docs/troubleshooting.md)**：
+常见症状与完整处置见 **[docs/troubleshooting.md](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md)**：
 
 | 症状 | 去哪一节 |
 |---|---|
@@ -437,7 +437,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   #
 | Windows 上 `update --apply` 弹出记事本打开 `pnpm.ps1` | §4（`.ps1` + `shell:true`；0.1.40 起改用 `.cmd` / `powershell -File`） |
 | `Watchdog: ⏳ not yet started` | §5（重新注册：`dsh-daemon reinstall`） |
 
-提 issue 前请附上 [§6](docs/troubleshooting.md#6-提交问题前请附上这些诊断信息) 列出的诊断输出。
+提 issue 前请附上 [§6](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md#6-提交问题前请附上这些诊断信息) 列出的诊断输出。
 
 ## 验证记录
 
