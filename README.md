@@ -373,9 +373,11 @@ watchdog **启动时及每 6 小时**检查 npm registry，并用 pnpm 更新 pr
   1. payload 可解析且 owner pid **已不在** → 立即回收（日志 `[update] reclaimed stale lock (pid N is gone)`），继续更新；
   2. payload 不可解析且 mtime 超过 **60 分钟**（TTL 故意放宽：慢网络下的 `pnpm install` 可能跑很久）→ 回收后继续；
   3. owner 仍活着且锁未过期 → 保持 `locked`，并在 `status` / 更新输出里显示 `owner PID N, held Ns`；
-  4. owner 活着但已过期 → **仍保持 locked 并记录年龄**（无法证明它不是一次真正缓慢的更新，安全侧优先）。
+  4. owner 仍存活时**不按年龄抢占**（无法证明它不是一次真正缓慢的更新，安全侧优先）；TTL 只用于「内容不可解析、无从判断 owner」的情形。`status` 会显示 `owner PID N, held Ns` 便于人工判断。
 
-  `finally` 释放前会比对文件里的 token（`<pid>:<启动时间>`），**绝不删除别人的锁**。因此 SIGKILL、休眠/关机、CLI 被 180 秒预算杀掉等场景留下的锁会在下一次检查自动回收，不必再手工 `rm ~/.dsh/daemon/.daemon-update.lock`。
+  `finally` 释放前会比对文件里的 token（`<pid>:<启动时间>`），**绝不删除别人的锁**。因此 SIGKILL、休眠/关机、CLI 被 180 秒预算杀掉等场景留下的锁，会在下一次检查自动回收——**绝大多数情况下不必再手工删锁**。
+  **例外（逃生口仍然保留）**：判定只依赖 pid 存活，**pid 被系统复用**给另一个进程时，陈旧锁会被误判为「仍在更新」而一直 `locked`；此时 `status` 会显示 `owner PID N, held <很久>`，确认该进程与更新无关后仍可手工删除：
+  `rm -f ~/.dsh/daemon/.daemon-update.lock`（Windows：`del "%USERPROFILE%\.dsh\daemon\.daemon-update.lock"`）。
 - **Windows 下的 pnpm（v0.1.40 起）**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，而 `cmd.exe` 不会执行 `.ps1`（交给文件关联 ⇒ 记事本），更新从未开始。现在安装期优先取同目录 `pnpm.cmd`，取不到则记录 `powershell:` 标记；运行期用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <pnpm.ps1>` 显式执行，`.cmd`/`.bat` 走 `cmd.exe /d /s /c` 并对路径加引号（`C:\Program Files\...`）。**任何分支都不再使用 `shell: true`**。pnpm 子进程有总超时（默认 30 分钟），超时 kill 进程树、记 `error` 并释放锁。
 - **失败安全**：registry 不可达、pnpm 失败或更新后版本不一致只会写日志行与检查状态；旧包保持安装（pnpm store 保留旧版本，`dsh plugin --profile web add @chenkai114/dsh-daemon@<旧版>` 可回滚）。
 
