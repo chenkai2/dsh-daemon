@@ -512,7 +512,7 @@ into the generated watchdog script:
 ## Troubleshooting
 
 Start by locating **which layer broke** (host plugin / client half / service registration), then follow the
-symptom-first guide. Full instructions live in **[docs/troubleshooting.md](docs/troubleshooting.md)** (Chinese).
+symptom-first guide. Full instructions live in **[docs/troubleshooting.md](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md)** (Chinese).
 
 ```bash
 dsh-daemon status                                                 # version / watchdog / health
