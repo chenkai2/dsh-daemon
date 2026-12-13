@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.40 | **0.1.x 与 0.2.x** | **Windows 上 `update --apply` 从这一版起才真正可用**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，旧实现把它原样烘焙成可执行文件、再用 `shell:true` 交给 `cmd`，而 `cmd` 不执行 `.ps1`（交给文件关联 ⇒ **记事本**），更新从未开始、锁却留在盘上。现在安装期优先取同目录 `pnpm.cmd`（无则记 `powershell:` 标记），运行期 `.cmd`/`.bat` 走 `cmd.exe /d /s /c` 且路径逐项加引号、`.ps1` 走 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`，**所有分支 `shell:false`**。同时**更新锁自愈**：不再只看文件存在——owner pid 已死立即回收、内容不可解析且超 60 分钟回收、存活则不抢占，释放前比对 token 绝不删别人的锁；pnpm 子进程有 30 分钟总超时（超时杀进程树、记 `error`、释放锁）。另新增排查手册 `docs/troubleshooting.md` |
 | 0.1.39 | **0.1.x 与 0.2.x** | **Web 重启入口对旧版 dsh 可见**：按 dsh 版本自动选择设置槽位——`>= 0.2.3-alpha.3` 落到「设置 → 通用 → 更新」分组（原行为），`<= 0.2.2`（含 `0.2.2-rc.5`）落到通用列表；版本读不到时同样回退通用列表，因此任意版本至少有一行可见。两个槽位**结构上不会同时挂载**（不会出现两行）。新增受保护路由 `GET /dsh-daemon/client-info`（只回布尔值，不暴露版本号）。另修一条**从 0.1.30 一直潜伏**的测试时序断言：`restart-request` 里 `req2` 在 `done: healthy` 之后同步要求 `settled`，并发下会让发版门禁抖红（0.1.38 只修了同类中的 `held1`）|
 | 0.1.38 | **0.1.x 与 0.2.x** | **只改测试与发版流水线，无运行时行为变化**：① `pluginless-health` 按 5 个观察窗口拆成独立文件（G/H/I/J/M），失败时直接指出**是哪个窗口**；② 测试 runner 新增 `--jobs N`（每文件一个子进程，输出按文件整块打印，锚点等待随并发缩放），`publish.yml` 按门禁切到 `--jobs 3` ⇒ 发版测试从 **9m31s 降到 3m41s**，真实 2 vCPU CI 实测 **3m26s**；③ 顺带修掉两条被并发照出来的既有 flake（`restart-request` 的 `settled` 断言与设计赛跑、慢名单夹具 500/250ms 在负载下反序）|
 | 0.1.37 | **0.1.x 与 0.2.x** | 两个 follow-up：① **重启状态永不倒退**——所有写入在跨进程短锁内重读再合并，阶段单调（`requested < consumed < healthy < settled`，终态吸收），`recordSpawnResult` 只发无 phase 的补丁 ⇒ 不会再有「重启其实成功、页面却等 8 分钟报超时」；无 `node:fs` 的部署把 spawn 诊断写侧车 `.daemon-restart.spawn`（不再碰状态文件）；锁释放前比对 `<ms>:<pid>:<rand>`，绝不删别人的锁；状态写不进去时回 `503` 而不是假 `202`，`409` 增加 `superseded`，让「结果未知」降级 reload 而不是卡在「已被接管」。② **套件按文件预算**：`pluginless-health` 25 分钟、其余 15 分钟，`TIMEOUT` 不再混进 `FAIL` 也不进 `failing files`，汇总给 `RESULT:` 判定与 `slowest N`；`--timeout`/`--budget` 在 CI 下直接拒绝，参数拼错 exit 2 不再静默失效 |
@@ -612,6 +613,31 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.40 — Windows 更新链路修复 + 更新锁自愈 + 排查手册
+
+**现场**（Windows，dsh 0.2.2-rc.5）：执行 `dsh-daemon update --apply` 时，系统**用记事本打开了 `pnpm.ps1`**，更新从未开始；
+随后每次检查都报 `another update is in progress`，但没有任何更新在跑（只能手工删锁）。而 `status` 里 `Local/Latest` 还是旧值，
+因为那三行读的是缓存，watchdog 没起来就不会刷新。
+
+1. **Windows pnpm 解析**：`resolvePnpmBin()` 过去把 `where pnpm` 的结果原样接受——Windows 上常是 `...\npm\pnpm.ps1`。
+   现在 `.ps1` 一律优先改写为同目录 `pnpm.cmd`；没有 `.cmd` 时返回 `powershell:<path>` 标记，**绝不返回裸 `.ps1`**。
+   老的烘焙值（≤0.1.39 写进去的 `.ps1`）也会在运行期被改写并记一行
+   `[update] baked pnpm is a PowerShell script; using <...>`。
+2. **Windows 执行**：不再 `shell:true`。`.cmd`/`.bat` 走 `cmd.exe /d /s /c` 并给**每个 token 加引号**
+   （含 `C:\Program Files\...` 这种带空格的路径），`.ps1` 走 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`，
+   `.exe`/原生直接执行。**任何分支都不会再把 `.ps1` 交给文件关联。**
+3. **更新锁自愈**：`.daemon-update.lock` 内容 `<pid>:<epoch-ms>`。判定阶梯：pid 已死 → 立即回收；内容不可解析且超 60 分钟 → 回收；
+   owner 存活 → 不抢占（`status` 显示 `owner PID N, held Ns`）；释放前比对 `<pid>:<启动时间>`，**绝不删别人的锁**。
+   并发安全用 `rename()` 单赢家（实测 6 路同时 `--apply` 抢同一把陈旧锁：0 重叠、恰好 1 个赢家）。
+   **例外**：pid 被系统复用时仍会一直 `locked`，手工删锁是终极逃生口（README 已写明，不做过承诺）。
+4. **pnpm 总超时**：默认 30 分钟（`DSH_DAEMON_PNPM_TIMEOUT_MS`）。超时 → 杀进程树（POSIX 进程组 / Windows `taskkill /T /F`）
+   → 状态记 `error` 并带原因 → 释放锁。失败不再靠“留一个锁”来表达。
+5. **排查手册**：新增 [`docs/troubleshooting.md`](docs/troubleshooting.md)，按症状分层（host / 客户端 / 注册），
+   覆盖本文提到的全部五个坑，并给出提 issue 的必备诊断清单。
+
+**升级动作**：`dsh_daemon_reinstall` 不需要（本版不改 plist/unit/CLI 路径）。但**建议升级后跑一次** `dsh-daemon reinstall`
+再 `dsh-daemon update`：前者重写注册并启动 watchdog，后者只刷新检查缓存（不执行 pnpm，安全）。Windows 上此后
+`update --apply` 才可用；在此之前请用 `dsh plugin --profile <p> add @chenkai114/dsh-daemon@<版本>` 手动升级。
 ### v0.1.39 — 重启入口对旧版 dsh 可见（0.2.2 及更早）
 
 **现场**：Web 设置页的重启行只在 dsh `>= 0.2.3-alpha.3` 上出现。原因是它注册到分组槽位

@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.40 | **0.1.x and 0.2.x** | **On Windows, `update --apply` only truly works from this version**: `where pnpm` usually returns the PowerShell script `pnpm.ps1`; the old code baked it as an executable and handed it to `cmd` via `shell:true`, and `cmd` does not execute `.ps1` (it opens the file association => **Notepad**), so the update never started while the lock stayed behind. Now install-time resolution prefers a sibling `pnpm.cmd` (or records a `powershell:` marker), and at run time `.cmd`/`.bat` go through `cmd.exe /d /s /c` with per-token quoting, `.ps1` goes through `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`, and **every branch is `shell:false`**. The update lock is also self-healing: no longer `existsSync`-only — a dead owner pid is reclaimed at once, unreadable content older than 60 minutes is reclaimed, a live owner is never preempted, and release compares the token so it never deletes someone else's lock; pnpm gets a 30-minute total timeout (kill the tree, record `error`, release the lock). Adds the `docs/troubleshooting.md` manual as well |
 | 0.1.39 | **0.1.x and 0.2.x** | **The web restart row now appears on older dsh**: the settings slot is chosen by dsh version — `>= 0.2.3-alpha.3` keeps the grouped **Settings -> General -> Updates** entry (unchanged), while `<= 0.2.2` (including `0.2.2-rc.5`) goes into the un-grouped General list; an unreadable version also falls back to the un-grouped list, so at least one row is always visible. The two slots can **never** both mount (no duplicate row). New authenticated route `GET /dsh-daemon/client-info` (boolean only, no version exposure). Also fixes a test assertion that had been latent since 0.1.30: `req2` in `restart-request` demanded `settled` synchronously right after `done: healthy`, which made the publish gate flaky under concurrency (0.1.38 fixed only its sibling `held1`) |
 | 0.1.38 | **0.1.x and 0.2.x** | **Test infra and the publish pipeline only — no runtime change**: (1) `pluginless-health` is split into 5 independent files by observation window (G/H/I/J/M), so a failure names **which window** broke; (2) the test runner gains `--jobs N` (one child process per file, per-file buffered output, anchor waits scaled with concurrency) and `publish.yml` moves to `--jobs 3` per the acceptance gate => the release suite drops from **9m31s to 3m41s**, measured at **3m26s** on the real 2-vCPU CI runner; (3) two pre-existing flakes that concurrency exposed are fixed (`restart-request`'s `settled` assertion was racing the design; the slowest-N fixtures 500/250ms could reorder under load) |
 | 0.1.37 | **0.1.x and 0.2.x** | Two follow-ups: ① **the restart status never regresses** — every write re-reads and merges under a short cross-process lock, the phase is monotonic (`requested < consumed < healthy < settled`, terminal states absorbing), and `recordSpawnResult` sends a phase-less patch ⇒ no more "the restart succeeded but the page waited 8 minutes and reported a timeout"; deployments without `node:fs` write the spawn diagnostic to the sidecar `.daemon-restart.spawn` (never touching the status file); a lock is only released after comparing `<ms>:<pid>:<rand>`, so a stalled holder never deletes someone else's lock; if the status cannot be written the route answers `503` instead of a fake `202`, and `409` now carries `superseded` so "outcome unknown" degrades to a reload instead of a dead end. ② **Per-file timeout budgets** for the suite: `pluginless-health` gets 25 minutes, everything else 15; `TIMEOUT` is no longer lumped with `FAIL` nor listed under `failing files`, and the summary prints a `RESULT:` verdict plus `slowest N`; `--timeout`/`--budget` are refused under CI and a typo now exits 2 instead of silently doing nothing |
@@ -735,6 +736,32 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.40 — Windows update path fixed, self-healing update lock, troubleshooting manual
+
+**Context** (Windows, dsh 0.2.2-rc.5): running `dsh-daemon update --apply` **opened `pnpm.ps1` in Notepad** and the update never
+started; every later check then reported `another update is in progress` with nothing running (the only escape was deleting the lock by
+hand). `status` also showed a stale `Local/Latest`, because those lines come from a cached check record that only the watchdog refreshes.
+
+1. **Windows pnpm resolution**: `resolvePnpmBin()` used to accept whatever `where pnpm` printed — often `...\npm\pnpm.ps1`.
+   Now a `.ps1` is rewritten to a sibling `pnpm.cmd` when present, otherwise recorded as a `powershell:<path>` marker; **a bare
+   `.ps1` is never returned**. Baked values from <= 0.1.39 are rewritten at run time with a log line
+   `[update] baked pnpm is a PowerShell script; using <...>`.
+2. **Windows execution**: no more `shell:true`. `.cmd`/`.bat` go through `cmd.exe /d /s /c` with **every token quoted** (including
+   paths like `C:\Program Files\...`), `.ps1` goes through `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`, and native
+   `.exe` runs directly. **No branch can hand a `.ps1` to the file association any more.**
+3. **Self-healing update lock**: `.daemon-update.lock` holds `<pid>:<epoch-ms>`. Ladder: dead pid => reclaim immediately; unreadable
+   content older than 60 minutes => reclaim; a live owner is never preempted (`status` prints `owner PID N, held Ns`); release compares
+   `<pid>:<start time>` so it **never deletes someone else's lock**. Reclaim is single-winner via `rename()` (measured: 6 concurrent
+   `--apply` against one stale lock => 0 overlap, exactly 1 winner). **Exception**: a reused PID keeps the lock `locked`; deleting it by
+   hand remains the last resort (documented, not over-claimed).
+4. **pnpm total timeout**: 30 minutes by default (`DSH_DAEMON_PNPM_TIMEOUT_MS`). On timeout it kills the process tree (POSIX group /
+   Windows `taskkill /T /F`), records `error` with a reason, and releases the lock — failures are no longer expressed by leaving a lock.
+5. **Troubleshooting manual**: new [`docs/troubleshooting.md`](docs/troubleshooting.md), organised by symptom and by layer
+   (host / client / registration), with the diagnostic bundle to attach to an issue.
+
+**Upgrade action**: `dsh_daemon_reinstall` is not required (no plist/unit/CLI path change). Still recommended after upgrading: run
+`dsh-daemon reinstall` (rewrites registration and starts the watchdog) then `dsh-daemon update` (check only, never runs pnpm). From this
+version on, `update --apply` works on Windows; before it, upgrade with `dsh plugin --profile <p> add @chenkai114/dsh-daemon@<version>`.
 ### v0.1.39 — the restart row reaches older dsh (0.2.2 and earlier)
 
 **Context**: the settings row only showed up on dsh `>= 0.2.3-alpha.3`, because it registers into the grouped slot
