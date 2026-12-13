@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.39 | **0.1.x 与 0.2.x** | **Web 重启入口对旧版 dsh 可见**：按 dsh 版本自动选择设置槽位——`>= 0.2.3-alpha.3` 落到「设置 → 通用 → 更新」分组（原行为），`<= 0.2.2`（含 `0.2.2-rc.5`）落到通用列表；版本读不到时同样回退通用列表，因此任意版本至少有一行可见。两个槽位**结构上不会同时挂载**（不会出现两行）。新增受保护路由 `GET /dsh-daemon/client-info`（只回布尔值，不暴露版本号）。另修一条**从 0.1.30 一直潜伏**的测试时序断言：`restart-request` 里 `req2` 在 `done: healthy` 之后同步要求 `settled`，并发下会让发版门禁抖红（0.1.38 只修了同类中的 `held1`）|
 | 0.1.38 | **0.1.x 与 0.2.x** | **只改测试与发版流水线，无运行时行为变化**：① `pluginless-health` 按 5 个观察窗口拆成独立文件（G/H/I/J/M），失败时直接指出**是哪个窗口**；② 测试 runner 新增 `--jobs N`（每文件一个子进程，输出按文件整块打印，锚点等待随并发缩放），`publish.yml` 按门禁切到 `--jobs 3` ⇒ 发版测试从 **9m31s 降到 3m41s**，真实 2 vCPU CI 实测 **3m26s**；③ 顺带修掉两条被并发照出来的既有 flake（`restart-request` 的 `settled` 断言与设计赛跑、慢名单夹具 500/250ms 在负载下反序）|
 | 0.1.37 | **0.1.x 与 0.2.x** | 两个 follow-up：① **重启状态永不倒退**——所有写入在跨进程短锁内重读再合并，阶段单调（`requested < consumed < healthy < settled`，终态吸收），`recordSpawnResult` 只发无 phase 的补丁 ⇒ 不会再有「重启其实成功、页面却等 8 分钟报超时」；无 `node:fs` 的部署把 spawn 诊断写侧车 `.daemon-restart.spawn`（不再碰状态文件）；锁释放前比对 `<ms>:<pid>:<rand>`，绝不删别人的锁；状态写不进去时回 `503` 而不是假 `202`，`409` 增加 `superseded`，让「结果未知」降级 reload 而不是卡在「已被接管」。② **套件按文件预算**：`pluginless-health` 25 分钟、其余 15 分钟，`TIMEOUT` 不再混进 `FAIL` 也不进 `failing files`，汇总给 `RESULT:` 判定与 `slowest N`；`--timeout`/`--budget` 在 CI 下直接拒绝，参数拼错 exit 2 不再静默失效 |
 | 0.1.36 | **0.1.x 与 0.2.x** | 修 issue #13 的 mac 韧性五连：① `discover()` 回退链（请求 body / 进程 env 的 `DSH_DAEMON_DSH_BIN`、`~/.local/bin/dsh`、**运行中的 dsh**、`~/.local/lib`、`dirname(execPath)/../lib`、`npm root -g`），空 catch 改为写 watchdog 日志；② Homebrew 的 `Cellar/node/<ver>` 换成稳定的 `<prefix>/bin/node`，CLI 不再写进 Cellar，`ProgramArguments[0]` 失效算 drift 并自愈；③ 安装时解析 pnpm 绝对路径（含 `corepack pnpm` 回退）+ plist/unit 写 `PATH`，没有包管理器时只记一次 `no-package-manager`；④ 安装设置持久化到 `<dshHome>/daemon/config.json`（解析后的布尔/毫秒值），升级重生成按 `override > env > config.json > 默认` 合并，不再把 `download` 悄悄改回 `restart`；⑤ reinstall 不再清 `.daemon-stopped`，仅 `start` 与 `uninstall` 清除。**旧安装需 `dsh_daemon_reinstall` 才能拿到新 plist 的 PATH/node 与 config.json**；同时加 issue #11 的 **Web 重启入口**：设置里一行「重启 DSH web」、可收藏的 `/dsh-daemon/ui` 控制页、`POST /dsh-daemon/restart`（`auth: required` + 严格同源，先回 202 再由 watchdog 分离执行），以及 `dsh_daemon_restart` 工具；**这是最后一次需要打开终端重启** |
@@ -578,6 +579,34 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.39 — 重启入口对旧版 dsh 可见（0.2.2 及更早）
+
+**现场**：Web 设置页的重启行只在 dsh `>= 0.2.3-alpha.3` 上出现。原因是它注册到分组槽位
+`settings.general.group.updates.item`，而那个槽位是 dsh `0.2.3-alpha.3` 才引入的；`0.2.2` 及更早只有扁平的
+`settings.general.item`。`ctx.slots.inject` 对**不存在**的槽位**不报错**（只是永远不触发），所以旧版上是
+**静默无行、也无任何报错**。
+
+1. **按版本选槽位**：`lib/index.js` 新增 `DSH_GROUPED_SETTINGS_MIN = '0.2.3-alpha.3'` 与
+   `dshGroupedSettingsSlotSupported()`（沿用已有的 `versionGte`，支持 prerelease 排序）；版本从
+   `process.argv[1]` 起逐级向上找 `@deepseek-ai/dsh/package.json`（命中不了才回退到 shim 解析），
+   **每个插件实例只解析一次**并在 `apply()` 时预热，不在请求里 spawn。
+2. **客户端三态**：探测 `GET /dsh-daemon/client-info`（3s 上限、same-origin、`no-store`）→ 只有
+   `groupedSettingsSlot === true` 才用分组槽；**非 2xx / 超时 / JSON 坏 / 无 fetch 一律回退通用列表**。
+   只 `inject` **一个**槽位：`mountedSlot` latch 同步置位、`ctx.effect` 释放时取消未完成的 inject，
+   再加 dsh 自身"重复 id 抛错"兜底 ⇒ **不会出现两行**。
+3. **未知版本 ⇒ 通用列表**：扁平槽在 `0.2.2` 与 `0.3.0` 里都存在且都会被渲染，所以"读不到版本"仍然给一行
+   （可能落在未分组列表），而不是没有行。
+4. **不再回传版本号**：`client-info` 只返回 `{ ok, groupedSettingsSlot }`——客户端只需要布尔值，版本号是多余的指纹面。
+5. **顺带修一条潜伏的时序断言**：`test/restart-request.test.js` 的 `req2` 在 `done: healthy` 之后**同步**要求
+   `phase === 'settled'`，而 `settled` 是随后 auth 等待才写的。串行时靠假 web 秒回 token 侥幸绿，`--jobs 3`
+   下会红（0.1.38 修的是同类里的 `held1`，这处来自更早的提交）。改法与 `held1` 一致：核心不变量保持同步，
+   只有 phase 变成有界等待；并把既有正确点收敛到一个 `awaitSettled` helper。
+
+**升级动作**：`dsh_daemon_reinstall` **不需要**（本版不改 plist/unit/CLI）。要让设置页出现那一行，**重启一次 dsh web**
+（客户端半边在重启后加载）。任何版本也可直接用 `http://127.0.0.1:3080/dsh-daemon/ui`。
+
+**已知残余风险**：升级 dsh 但**没有重启**、且插件发生热重载时，可能读到磁盘上的新版本而运行在旧进程里，
+从而选到旧进程没有的槽位 ⇒ **该页面没有行**；重启 dsh 后恢复。`/dsh-daemon/ui` 始终可用，不受影响。
 ### v0.1.38 — 发版测试提速（只改测试与流水线，无运行时变化）
 
 **现场**：0.1.36 之后套件从 12 个文件涨到 26 步，`pluginless-health` 一个文件就占 **5m57s**（69%）；发版流水线
