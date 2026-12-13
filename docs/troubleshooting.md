@@ -109,9 +109,13 @@ Status: 🔒 another update is in progress
 - **0.1.40 起**：自动回收——
   - 锁内容 `<pid>:<写锁时间>`；pid **已死** ⇒ 立即回收；
   - 内容不可解析且 mtime 超过 **60 分钟** ⇒ 回收；
-  - 持有者**活着且新鲜** ⇒ 才是真的 `locked`（`status` 会带 `locked (owner PID N, held Ns)`）；
+  - 持有者**活着** ⇒ 视为真在进行中，`status` 会带 `locked (owner PID N, held Ns)`；**不按年龄抢占**；
   - 释放前比对 owner，**不会删别人的锁**；
   - pnpm 子进程有 **30 分钟总超时**（`DSH_DAEMON_PNPM_TIMEOUT_MS`），超时杀掉并记 `error`，不会留锁。
+
+  **唯一的例外：pid 被系统复用。** 判定只看 pid 是否存活，若那个号被另一个无关进程占用，陈旧锁会被误判为
+  「仍在更新」并一直 `locked`。此时 `status` 会显示 `owner PID N, held <很久>`——确认该进程与更新无关后，
+  **手工删锁仍然是终极逃生口**（见下面的命令）。
 
 **怎么判断**：
 
