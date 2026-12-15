@@ -262,6 +262,28 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
 3. A **`dsh_daemon_restart` tool** — also "return first, run the restart ~10 s later (on macOS via launchd first)", and its
    description says plainly that it restarts the server hosting the current session.
 
+#### installed vs loaded in `status`
+
+After upgrading the package in the profile but **before restarting dsh web**, the disk already has
+the new version while the running web keeps executing the old code. Both status surfaces (the
+generated `watchdog.js --status` and the `dsh_daemon_status` tool) therefore say both:
+
+```
+   Version: 0.1.41 (installed)
+   Loaded:  0.1.40 (web PID 7128, started 2026-12-14T15:45:12Z) — restart dsh web to apply 0.1.41
+```
+
+- identical => a single `   Version: <v>` line, keeping the old output compact;
+- different => the first line is marked `(installed)` and the second names the version the running
+  web actually loaded, its PID and start time, plus what activates the new one (a restart);
+- no runtime record (older plugin, or the web has not loaded the plugin yet) => `Loaded` says
+  `unknown` instead of guessing.
+
+The record is `$DSH_HOME/daemon/.dsh-plugin-runtime.json` (`{version, pid, startedAt}`), written when
+the web loads the plugin; both surfaces read the same file and `uninstall` removes it. One function,
+`runtimeVersionLines()`, decides the wording and is injected into the generated watchdog via
+`Function.prototype.toString()` so the two sides cannot drift.
+
 #### Which settings slot the row uses
 
 The row's settings slot is chosen from the running dsh version (threshold
