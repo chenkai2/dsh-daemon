@@ -215,6 +215,24 @@ dsh-daemon logs — dsh web startup diagnostics
 3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后再执行重启（macOS 优先经 launchd）」，描述里明确写了要先告知用户
    会重启当前会话所在的服务。
 
+#### `status` 里的 installed 与 loaded
+
+升级 profile 里的包之后、**重启 dsh web 之前**，磁盘上已经是新版本，运行中的 web 仍在执行旧代码。
+因此两处 status（生成的 `watchdog.js --status` 与 `dsh_daemon_status` 工具）都分开表述：
+
+```
+   Version: 0.1.41 (installed)
+   Loaded:  0.1.40 (web PID 7128, started 2026-12-14T15:45:12Z) — restart dsh web to apply 0.1.41
+```
+
+- 两者一致时只打印一行 `   Version: <v>`，保持原输出简洁；
+- 不一致时上一行标 `(installed)`，下一行说明运行中的 web 加载的是哪一版、PID 与启动时间，并明确「重启才生效」；
+- 读不到运行时记录时（更早版本的插件、或 web 还没加载到插件）`Loaded` 报 `unknown`，不猜。
+
+运行时记录是 web 进程加载插件时写下的 `$DSH_HOME/daemon/.dsh-plugin-runtime.json`
+（`{version, pid, startedAt}`），两处 status 读同一份，`uninstall` 一并清理。判定逻辑是同一个
+`runtimeVersionLines()`，生成 watchdog 时按 `Function.prototype.toString()` 注入，模板与插件不会各写一套。
+
 #### 设置槽位随 dsh 版本自动选择
 
 这一行注册到哪个设置槽位，由运行中的 dsh 版本决定（阈值 **0.2.3-alpha.3**）：
