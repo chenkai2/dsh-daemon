@@ -136,7 +136,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 | `dsh_daemon_logs` | dsh web 启动失败的明细入口：web 服务 stdout/stderr 日志尾部 + watchdog 日志尾部，附当前 `/health`、web PID 与本次启动时长。可选 `lines`（默认 50）与 `source`（`all`/`web`/`watchdog`）。终端等价命令 `dsh-daemon logs`。 |
 | `dsh_daemon_start` | 清除停止标记，确保 watchdog 运行，服务不健康时拉起。 |
 | `dsh_daemon_stop` | 写入停止标记（watchdog 不再重启），停止托管服务（若有）。绝不触碰当前会话。 |
-| `dsh_daemon_restart` | 重启 daemon 托管的 `dsh web`。**会重启当前会话所在的服务**：GUI 断开并重连、页面自动刷新，进行中的回合可能被中断。先返回，约 10s 后由 watchdog `--restart` 分离执行（让回合有机会把警告说完）。 |
+| `dsh_daemon_restart` | 重启 daemon 托管的 `dsh web`。**会重启当前会话所在的服务**：GUI 断开并重连、页面自动刷新，进行中的回合可能被中断。先返回，约 10s 后由 watchdog `--restart` 执行（macOS 优先经 launchd，失败才分离 spawn；让回合有机会把警告说完）。 |
 | `dsh_daemon_update` | 检查新版本（默认 `apply: false`）或下载并应用（`apply: true`）。也是大版本变更的人工入口。 |
 
 ### 命令行（`dsh-daemon`）
@@ -211,7 +211,7 @@ dsh-daemon logs — dsh web startup diagnostics
    不做裸 DOM 注入），显示安装/端口/PID/监控状态，一个「重启 dsh web」按钮，恢复后自动刷新。
    可收藏。`dsh-daemon status` 与 `dsh_daemon_status` 都会打印：
    `   Restart:  /dsh-daemon/ui on the GUI host:port (port 3080); or Settings → General → Updates in the web GUI`
-3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后分离重启」，描述里明确写了要先告知用户
+3. **`dsh_daemon_restart` 工具**：同样是「先返回、约 10s 后再执行重启（macOS 优先经 launchd）」，描述里明确写了要先告知用户
    会重启当前会话所在的服务。
 
 #### 设置槽位随 dsh 版本自动选择
@@ -237,9 +237,12 @@ dsh-daemon logs — dsh web startup diagnostics
   文件导致无限重启；重复 tick 不会二次重启。
 - tick 会校验 payload 的 `port`（防止多 profile/错误实例消费）与 TTL（150 秒），
   stop/uninstall 遗留的文件不会在 reinstall 后触发莫名重启。
-- 快路径仍优先：`detached` 原生 spawn（POSIX 即 `setsid`）；`require` 不可用时按 dsr 的阶梯
-  python3（`start_new_session=True`）→ perl（`POSIX::setsid`）→ `setsid -f` → 最后才 nohup，
-  并明确警告「可能被 `kill(-pgid)` 连坐，靠请求文件兜底」。
+- 快路径仍优先：macOS 上先把同一份 watchdog 命令交给 launchd（`launchctl submit -l
+  com.deepseek-ai.dsh-restart-<nonce>`），由 launchd 拉起的一次性 watchdog 执行重启；
+  launchctl 缺失、submit 失败或 job 未注册时回退 `detached` 原生 spawn（POSIX 即 `setsid`）。
+  `require` 不可用时按 dsr 的阶梯 python3（`start_new_session=True`）→ perl（`POSIX::setsid`）
+  → `setsid -f` → 最后才 nohup，并明确警告「可能被 `kill(-pgid)` 连坐，靠请求文件兜底」。
+  请求文件的消费顺序不变；macOS 为什么这样、最小环境等已知限制见[排查手册](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md) §6。
 - 重启锁带 owner PID：owner 被杀（正是连坐场景）时下个 tick 立即回收，而不是干等 120s TTL；
   请求 TTL 150s ≥ 锁 TTL 120s，且只有锁真的可回收时才判过期，避免 pid 复用时丢掉一次按键。
 - watchdog 完成后写一条可判定日志：
@@ -247,7 +250,16 @@ dsh-daemon logs — dsh web startup diagnostics
   （失败是 `[restart] failed: unhealthy ...`）。`dsh-daemon logs` 里 grep `[restart] done:` 即可判定。
 - `GET /dsh-daemon/restart-status?nonce=...`（`auth: 'required'`）只返回非敏感字段
   （nonce/phase/at/port/gen/settledBy/error/spawn 摘要），供客户端或脚本核对本次重启。`gen` 是
-  `.dsh-web.started` 代次锚点，nonce 仍是主标识。
+  `.dsh-web.started` 代次锚点，nonce 仍是主标识。`spawn.mode` 记这次实际走了哪条路：
+  `launchd:submit`（macOS，已交给 launchd；可带 `unverified`）、`resident-watchdog`
+  （resident watchdog 的 tick 已先消费请求，未重复提交）、`launchd:superseded`（更新的 nonce
+  拥有记录，不回退）、`native` / `ladder:<python3|perl|setsid|nohup>`（回退路径）；回退时
+  `spawn.attempted` 保留被回退掉的 launchd 诊断：`launchd:failed` / `launchd:unregistered` /
+  `launchd:invalid-nonce` / `launchd:no-launchctl` / `launchd:no-child-process`。
+  未列出的 `native:error` / `ladder:failed` 属异常态（快路径连 spawn 都没成功）；`spawn.pid` 只进日志、不进 status。
+  `unverified: true` 表示 launchctl 已接受提交，但注册状态无法确认（探针失败），或 job 已注册
+  却 ~1.2s 内没看到 PID（尚未起进程 / 已消失）；本次重启仍由请求文件兜底，且**不**触发回退，
+  否则两个 watchdog 会抢同一次重启。
 - **就绪阶段（页面什么时候刷新）**：`requested → consumed → healthy → settled`。
   `healthy` 只证明 `/health` 已应答 200，**不等于 GUI 可用**：`dsh web` 的插件 loader 在
   `/health` 之后才跑完，本机实测「停止 → 拉起」3.0s，而 token 行要到 **+20.3s** 才出现，
@@ -321,8 +333,9 @@ dsh-daemon logs — dsh web startup diagnostics
   `/dsh-daemon/command` 的「带 Origin 就 403」守卫 —— 浏览器对**同源 POST 也会带 `Origin`**。
 - 不带 `Origin` 的请求会被放行，原因只有一条：`auth: 'required'` 已经要求会话 cookie，
   而浏览器无法在跨站 POST 中省略 `Origin`。
-- 触发方式与 CLI 完全相同：分离执行 `node <watchdog.js> --restart`（watchdog 自己持有重启锁、
-  pid/端口簿记与健康等待），**不会**在 handler 里直接杀进程 —— 否则响应还没写完进程就没了。
+- 触发方式与 CLI 完全相同：执行 `node <watchdog.js> --restart`（macOS 优先经 `launchctl submit`
+  交给 launchd，失败再分离 spawn；watchdog 自己持有重启锁、pid/端口簿记与健康等待），**不会**在
+  handler 里直接杀进程 —— 否则响应还没写完进程就没了。
 - 未安装（没有 `watchdog.js`）→ `409` + `dsh_daemon_install`；监控已暂停（`.daemon-stopped`）
   → `409` + `dsh_daemon_start`；两种情况都不会 spawn。
 - 控制页对所有插值做 HTML 转义，并带 CSP 与 `nosniff`；脚本只请求同源的
@@ -437,7 +450,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   #
 | Windows 上 `update --apply` 弹出记事本打开 `pnpm.ps1` | §4（`.ps1` + `shell:true`；0.1.40 起改用 `.cmd` / `powershell -File`） |
 | `Watchdog: ⏳ not yet started` | §5（重新注册：`dsh-daemon reinstall`） |
 
-提 issue 前请附上 [§6](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md#6-提交问题前请附上这些诊断信息) 列出的诊断输出。
+提 issue 前请附上 [§7](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md#7-提交问题前请附上这些诊断信息) 列出的诊断输出。
 
 ## 验证记录
 
@@ -794,13 +807,15 @@ start 清除 → uninstall 清除 → 无参 uninstall 默认 purge）、`regist
 
 - `POST /dsh-daemon/restart`（`auth: 'required'`）：严格同源比较（`Origin` 与 `Host` 一致），
   先写入 nonce 作用域的请求/状态文件，再回 `202 {ok, requested, nonce, busy, pollTimeoutMs}`，
-  约 3s 后由生成的 watchdog `--restart` 分离执行；未安装 / 已暂停 / 已有重启在飞都回 `409` +
+  约 3s 后由生成的 watchdog `--restart` 执行（macOS 优先经 `launchctl submit` 交给 launchd，
+  失败才回退分离 spawn）；未安装 / 已暂停 / 已有重启在飞都回 `409` +
   可操作原因。**没有**新增第二套重启机制。
 - 请求文件保底：watchdog 每个 tick 原子消费 `.daemon-restart.request` 并按自己的重启路径执行，
   因此快路径被 `kill(-pgid)` 连坐时按钮最多晚一个 tick 生效（不再有 126s 空窗）；consume-then-act
   保证中途被杀也不会无限重启，payload 的 `port` + 150 秒 TTL 防止跨 profile/遗留文件误触发。
-- 回退阶梯照 `dsh-restart-bg.sh`：`detached` spawn → python3 `start_new_session` → perl
-  `POSIX::setsid` → `setsid -f` → 最后 nohup 并告警；锁带 owner PID，owner 被杀时立即回收。
+- 回退阶梯照 `dsh-restart-bg.sh`（launchd 不可用时才走到这里）：`detached` spawn → python3
+  `start_new_session` → perl `POSIX::setsid` → `setsid -f` → 最后 nohup 并告警；锁带 owner PID，
+  owner 被杀时立即回收。
 - `GET /dsh-daemon/restart-status?nonce=...`：只返回 nonce/phase/at/port/error/spawn 摘要；
   客户端与页面据此判定成功/失败，不再用 `/health` 200 猜测。
 - 就绪阶段 `requested → consumed → healthy → settled`：`healthy` 只代表 `/health` 已应答 200，

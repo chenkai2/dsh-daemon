@@ -219,7 +219,48 @@ dsh-daemon status
 
 ---
 
-## 6. 提交问题前，请附上这些诊断信息
+## 6. macOS：GUI 里重启后读不了 `~/Documents`（TCC）
+
+**现象**：在 Web GUI 里点「重启 DSH web」或用 `dsh_daemon_restart` 之后，会话里读 `~/Documents`、`~/Desktop` 报 `EPERM` / `Operation not permitted`；改用终端 `dsh-daemon restart` 就正常。
+
+**怎么判断**：
+
+1. 先看 watchdog 日志里的 spawn 行（主判据，不需要 cookie）：
+   ```bash
+   grep '\[restart\] spawn' ~/.dsh/daemon/logs/watchdog.log | tail -1   # 该行含 mode=
+   ```
+   `mode=launchd:submit` = 这次重启由 **launchd 拉起的一次性 watchdog** 执行；`mode=native` / `mode=ladder:*` = 回退到了老的分离 spawn（同一个 nonce 附近还有 `[restart] launchd ...` 一行写明回退原因）。
+   HTTP 的 `/dsh-daemon/restart-status` 也能看同一字段，但它是 `auth: 'required'`：命令行 `curl` 不带 GUI 会话 cookie 会 **401**。需要时把浏览器里该页面的会话 cookie 带进请求（`<cookie>` 从开发者工具 Application → Cookies 复制）：
+   ```bash
+   curl -s -H 'Cookie: <cookie>' 'http://127.0.0.1:3080/dsh-daemon/restart-status?nonce=<nonce>'
+   ```
+2. 重启后在同一条会话里读 `~/Documents`（主证据）：被拒即复现。`~/Library/Mail` **只作旁证**——它属于**完全磁盘访问权限**（FDA）保护范围，**能读**通常说明责任进程是 Terminal 这类有 FDA 的身份，`EPERM` 多半说明身份已切到 node / launchd job；但**单凭 Mail 不能证明**责任进程是谁。**修复目标是 `~/Documents` 可读**；修复后 Mail 若从可读变成 `EPERM`，只是与「身份从旧 web / Terminal 链路切走」一致，不能单独当证据。
+3. TCC 日志（主证据）看是谁被记了账：
+   ```bash
+   log show --last 2m --predicate 'subsystem == "com.apple.TCC"' | grep -i -m5 documents
+   ```
+   拒绝记录通常带 `responsible`（责任进程）字段，它才是「责任进程是谁」的直接依据。
+
+**根因**：macOS TCC 按**责任进程**（responsible process）记账。老做法是 web 进程里 `CP.spawn(watchdog --restart, { detached: true })` —— `detached` 只脱离进程组，**不改 TCC 归属**：新 web 的责任进程仍是那个即将退出的旧 web，而旧 web 从没按需申请过 Documents 访问，于是被拒。终端链路（Terminal → CLI → 新 web）的责任进程是 Terminal，所以正常。
+
+**这个版本怎么绕开**：macOS 上先把同一份 watchdog 命令交给 launchd（`launchctl submit -l com.deepseek-ai.dsh-restart-<nonce> -o <watchdog.log> -e <watchdog.log> -- <node> <watchdog.js> --restart --from-request --nonce=<nonce>`），重启由 **launchd 启动的一次性 watchdog（node）** 执行，TCC 记在那个 launchd job 上，不再是旧 web。**不是**「launchd 本体拥有身份」——launchd 只是启动者，被记账的是它拉起的 node。launchctl 缺失、submit 失败或 job 未注册时，仍回退老的分离 spawn（诊断见上）。
+
+**前提与已知限制**：
+
+- 只对**正常 launchd 注册**的 watchdog 成立：`launchctl list com.deepseek-ai.dsh-watchdog` 能查到。正常注册时 resident watchdog 本身就是 launchd 拉起的，请求可能已被它先消费（或本 nonce 已进入终态，`spawn.mode=resident-watchdog`）身份也没问题；但 install / `doStart` 的 `nohup` 兜底会从 web 里起一个 resident watchdog，那条路径起的 watchdog 仍是旧身份（靠它消费请求的重启也仍是旧身份）——属于 follow-up，**不在**本次覆盖范围；遇到先 `dsh-daemon reinstall`，让 watchdog 回到 launchd 名下。
+- launchd job 只继承 launchd 的环境（`HOME`/`PATH`/`SHELL`/`TMPDIR`/`USER`），**没有** `LANG`、代理变量和 `DSH_*`；watchdog 用自己的 env 拼 web env ⇒ 经这条路径重启后 web 看不到它们。已装 LaunchAgent、watchdog 由 launchd 拉起的机器本来如此；要保留就把变量写进 plist 的 `EnvironmentVariables`（`reinstall` 会重生成 plist，手工改动会丢）。
+- submit 的 job 退出后 label 仍留在 `launchctl list`；下一次提交前会 best-effort 清扫（`pid` 为空且 nonce 时间戳超过 10 分钟），清扫失败不影响本次重启。
+
+**处置 / 验证**：
+
+- 重启后确认日志行 / `restart-status` 里的 `spawn.mode` 是 `launchd:submit`；可带 `unverified: true`：launchctl 已接受提交，但注册状态无法确认（探针失败），或 job 已注册却 ~1.2s 内没看到 PID（尚未起进程 / 已消失）。此时重启仍由请求文件兜底，仍算已交给 launchd，**不**回退。
+- 在同一条会话里再读一次 `~/Documents`：可读即目标达成。`~/Library/Mail` 通常变 `EPERM`（FDA 授权一般给 Terminal 那类身份），属预期旁证，不是回归；责任进程仍以 `~/Documents` 探针与 TCC 日志为准。
+- 仍被拒 ⇒ 先按「前提」核对 watchdog 的注册来源，再 `dsh-daemon reinstall` 后重试。
+- 判断是否走过回退：`grep '\[restart\] launchd' ~/.dsh/daemon/logs/watchdog.log`（`submit failed` / `unavailable` / `resident watchdog already consumed` 各一行）。
+
+---
+
+## 7. 提交问题前，请附上这些诊断信息
 
 ```bash
 dsh-daemon status
@@ -240,7 +281,7 @@ Get-ChildItem "$env:APPDATA\npm\pnpm.*" | Select-Object Name
 
 ---
 
-## 7. 已知限制（不是 bug，别再排查）
+## 8. 已知限制（不是 bug，别再排查）
 
 | 限制 | 说明 |
 |---|---|
@@ -249,7 +290,7 @@ Get-ChildItem "$env:APPDATA\npm\pnpm.*" | Select-Object Name
 | 多 profile 共用一个状态目录 | `$DSH_HOME/daemon` 是共享的；不同 profile 的 daemon 不要同时启停 |
 | 旧 watchdog 没有请求文件协议 | 升级后首次运行前，`/dsh-daemon/restart` 回 `202` 但带 `fallback:false`，UI 提示「结果未知 + reinstall」 |
 
-## 8. 相关文档
+## 9. 相关文档
 
 - 仓库 [README](../README.md)：安装、架构、状态文件表、版本变更。
 - 重启协议与就绪判据：README「Web 里的重启入口」小节。

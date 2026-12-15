@@ -168,7 +168,7 @@ nine model-callable tools:
 | `dsh_daemon_logs` | The detail entry point for a failed dsh web start: the tail of the web server's stdout/stderr log and of the watchdog log, plus the current `/health` code, web PID and launch age. Optional `lines` (default 50) and `source` (`all`/`web`/`watchdog`). Terminal equivalent: `dsh-daemon logs`. |
 | `dsh_daemon_start` | Clears the stopped flag, ensures the watchdog runs, launches the server if unhealthy. |
 | `dsh_daemon_stop` | Writes the stopped flag (watchdog will not restart), stops the daemon-managed server if one is running. Never touches the current session. |
-| `dsh_daemon_restart` | Restarts the daemon-managed `dsh web`. **This restarts the server hosting the current session**: the GUI disconnects and reconnects, the page reloads, and a turn in flight may be interrupted. Returns first; the watchdog `--restart` is spawned detached ~10 s later (so the turn can deliver its warning). |
+| `dsh_daemon_restart` | Restarts the daemon-managed `dsh web`. **This restarts the server hosting the current session**: the GUI disconnects and reconnects, the page reloads, and a turn in flight may be interrupted. Returns first; the watchdog `--restart` runs ~10 s later (on macOS via launchd first, detached spawn only as fallback; so the turn can deliver its warning). |
 | `dsh_daemon_update` | Check for a newer version (`apply: false`, default) or download and apply it (`apply: true`). Also the manual entry point for major version changes. |
 
 ### Command line (`dsh-daemon`)
@@ -258,7 +258,7 @@ control, so the only way was a terminal and `dsh-daemon restart`. v0.1.36 ships 
    install/port/PID/monitoring status and a big restart button that reloads after recovery.
    Both `dsh-daemon status` and `dsh_daemon_status` print:
    `   Restart:  /dsh-daemon/ui on the GUI host:port (port 3080); or Settings → General → Updates in the web GUI`
-3. A **`dsh_daemon_restart` tool** — also "return first, restart detached ~10 s later", and its
+3. A **`dsh_daemon_restart` tool** — also "return first, run the restart ~10 s later (on macOS via launchd first)", and its
    description says plainly that it restarts the server hosting the current session.
 
 #### Which settings slot the row uses
@@ -289,10 +289,15 @@ unaffected by this choice.
   not restart twice.
 - The tick validates the payload's `port` (no cross-profile consumption) and a 150-second TTL
   (a file left by stop/uninstall must not restart anything after a reinstall).
-- The fast path stays: native `detached` spawn (that is `setsid` on POSIX). When `require` is
+- The fast path stays: on macOS the same watchdog command goes to launchd first (`launchctl
+  submit -l com.deepseek-ai.dsh-restart-<nonce>`), so a one-shot watchdog started by launchd
+  performs the restart; if launchctl is missing, the submit fails, or the job does not register,
+  it falls back to the native `detached` spawn (that is `setsid` on POSIX). When `require` is
   unavailable the launcher follows dsr's ladder: python3 (`start_new_session=True`) → perl
   (`POSIX::setsid`) → `setsid -f` → nohup last, with an explicit warning that `kill(-pgid)` can
-  still take it down and the request file is the backstop.
+  still take it down and the request file is the backstop. The request-file order is unchanged;
+  why macOS needs this and its known limits (minimal launchd environment, resident-watchdog
+  identity) are in the [troubleshooting guide](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md) §6.
 - The restart lock stores the owner PID: when the owner is killed (the collateral-kill case),
   the next tick reclaims it immediately instead of waiting out the 120 s TTL. The request TTL is
   150 s (>= the 120 s lock TTL) and a request is only dropped once the lock is reclaimable, so
@@ -302,7 +307,18 @@ unaffected by this choice.
   (`[restart] failed: unhealthy ...` on failure). Grep `[restart] done:` in `dsh-daemon logs`.
 - `GET /dsh-daemon/restart-status?nonce=...` (`auth: 'required'`) returns non-sensitive fields
   only (nonce/phase/at/port/gen/settledBy/error/spawn summary) for the client or scripts. `gen` is the
-  `.dsh-web.started` generation anchor; the nonce stays the primary identity.
+  `.dsh-web.started` generation anchor; the nonce stays the primary identity. `spawn.mode` records
+  which path this restart actually took: `launchd:submit` (macOS, handed to launchd; may carry
+  `unverified`), `resident-watchdog` (the resident watchdog's tick already consumed the request, so
+  nothing was submitted), `launchd:superseded` (a newer nonce owns the record; no fallback),
+  `native` / `ladder:<python3|perl|setsid|nohup>` (fallback). On a fallback, `spawn.attempted` keeps
+  the launchd diagnostic that was stepped over: `launchd:failed` / `launchd:unregistered` /
+  `launchd:invalid-nonce` / `launchd:no-launchctl` / `launchd:no-child-process`.
+  Unlisted `native:error` / `ladder:failed` are abnormal (even the fast-path spawn failed); `spawn.pid` is logged but not stored in status.
+  `unverified: true` means launchctl accepted the submit but the registration could not be
+  confirmed (the probe failed), or the job registered yet no PID appeared within ~1.2s (not
+  started yet, or already gone); the request file still applies the restart, and it does **not**
+  trigger a fallback (two watchdogs would fight over one restart).
 - **Readiness ladder (when the page reloads)**: `requested -> consumed -> healthy -> settled`.
   `healthy` only proves `/health` answered 200 - it does **not** mean the GUI is usable: `dsh
   web`'s plugin loader finishes AFTER `/health`, and on the live machine the stop->launch hop took
@@ -395,8 +411,9 @@ unaffected by this choice.
   POSTs too**, so that guard would 403 the button itself.
 - A request with no `Origin` is allowed for one reason only: `auth: 'required'` still demands
   the session cookie, and a browser cannot omit `Origin` from a cross-site POST.
-- The trigger is exactly the CLI's: `node <watchdog.js> --restart` spawned detached (the
-  watchdog owns the restart lock, pid/port bookkeeping and the health wait). Nothing here
+- The trigger is exactly the CLI's: `node <watchdog.js> --restart` (on macOS submitted to launchd
+  first, with a detached spawn only as fallback; the watchdog owns the restart lock, pid/port
+  bookkeeping and the health wait). Nothing here
   signals dsh web directly — that would kill the process before the response flushes.
 - Missing `watchdog.js` → `409` + `dsh_daemon_install`; paused monitoring (`.daemon-stopped`)
   → `409` + `dsh_daemon_start`; neither path spawns anything.
@@ -946,14 +963,16 @@ restart button, so users must open a terminal and run `dsh-daemon restart`.
 
 - `POST /dsh-daemon/restart` (`auth: 'required'`): strict same-origin comparison (`Origin`
   must equal `Host`); writes the nonce-scoped request/status files, answers
-  `202 {ok, requested, nonce, busy, pollTimeoutMs}` first, then tries the generated watchdog's
-  `--restart` detached ~3 s later; not installed / paused / already restarting returns `409`
+  `202 {ok, requested, nonce, busy, pollTimeoutMs}` first, then runs the generated watchdog's
+  `--restart` ~3 s later (on macOS via `launchctl submit` first, with a detached spawn only as
+  fallback); not installed / paused / already restarting returns `409`
   with an actionable reason. **No second restart mechanism was added.**
 - Request-file backstop: every watchdog tick atomically consumes `.daemon-restart.request`
   and restarts through its own path, so a fast path collateral-killed by `kill(-pgid)` still
   takes effect within one tick (no more 126 s gap). Consume-then-act means a crash cannot
   loop; the payload's `port` plus a 150-second TTL guard cross-profile/leftover files.
-- Launcher ladder per `dsh-restart-bg.sh`: `detached` spawn → python3 `start_new_session` →
+- Fallback ladder per `dsh-restart-bg.sh` (reached only when launchd is unavailable): `detached`
+  spawn → python3 `start_new_session` →
   perl `POSIX::setsid` → `setsid -f` → nohup last with a warning. The lock stores the owner
   PID, so a killed owner is reclaimed immediately instead of after the 120 s TTL.
 - `GET /dsh-daemon/restart-status?nonce=...` returns non-sensitive nonce/phase/at/port/error/
