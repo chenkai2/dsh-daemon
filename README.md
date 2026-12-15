@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.42 | **0.1.x 与 0.2.x** | **`status` 分开报告 installed 与 loaded，升级未重启不再谎报「已是新版」**：升级 profile 里的包之后、重启 dsh web 之前，磁盘已经是新版本，运行中的 web 仍在执行旧代码；过去只读磁盘 `package.json`，于是 `Version: 0.1.41` 让人以为新逻辑（例如 GUI 重启改走 launchd）已经生效。现在 web 进程加载插件时写 `$DSH_HOME/daemon/.dsh-plugin-runtime.json`（版本 / PID / 启动时间），两处 status（生成的 `watchdog.js --status` 与 `dsh_daemon_status`）共用同一个 `runtimeVersionLines()` 判定：一致时仍只打印一行 `Version: <v>`；不一致时 `Version: <新> (installed)` + `Loaded:  <旧> (web PID N, started <ISO>) — restart dsh web to apply <新>`；读不到记录（更早版本或 web 未加载插件）时 `Loaded: unknown`，不猜。判定函数按 `Function.prototype.toString()` 注入生成物，模板与插件不会各写一套；`uninstall` 一并清理该记录 |
 | 0.1.41 | **0.1.x 与 0.2.x** | **macOS 上 GUI 重启改由 launchd 执行，新 web 不再继承旧 web 的 TCC 身份**：过去 `spawnWatchdogRestart()` 在 web 进程里 `CP.spawn` 出 `watchdog --restart`，重启后的 web 是旧 web 的子孙进程，而 macOS 把「文稿 / 下载 / 完全磁盘访问」这类授权记在**责任进程**上 ⇒ 从 GUI 点重启后权限时有时无，终端 `dsh-daemon restart` 却正常。现在 darwin 优先 `launchctl submit` 一个 one-shot job（label 按 nonce 唯一），由 launchd 拉起 watchdog 执行重启。submit 的退出码不可信（实测不存在的程序也 exit 0），提交后用 `launchctl list <label>` 校验 ProgramArguments 含本次 nonce 并轮询 `PID`：探针超时/报错只标 `unverified` 且**不回退**，两次确认未注册才回退 native。请求文件可能被 resident watchdog 的 10s tick 抢先消费，故提交前先查 status，命中则报 `resident-watchdog` 或 `launchd:superseded`（都不重复提交）。Linux/Windows、`DSH_DAEMON_NO_SYSTEM=1`、launchctl 缺失、submit 失败仍走原有 native → shell 阶梯，顺序未动。真机（macOS 14.5）：新 web 的父进程是 launchd 名下的一次性 watchdog（PPID 1），`restart-status.spawn.mode=launchd:submit`，`~/Documents` 可读而 `~/Library/Mail` 由可读变 EPERM —— 身份确实换了 |
 | 0.1.40 | **0.1.x 与 0.2.x** | **Windows 上 `update --apply` 从这一版起才真正可用**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，旧实现把它原样烘焙成可执行文件、再用 `shell:true` 交给 `cmd`，而 `cmd` 不执行 `.ps1`（交给文件关联 ⇒ **记事本**），更新从未开始、锁却留在盘上。现在安装期优先取同目录 `pnpm.cmd`（无则记 `powershell:` 标记），运行期 `.cmd`/`.bat` 走 `cmd.exe /d /s /c` 且路径逐项加引号、`.ps1` 走 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`，**所有分支 `shell:false`**。同时**更新锁自愈**：不再只看文件存在——owner pid 已死立即回收、内容不可解析且超 60 分钟回收、存活则不抢占，释放前比对 token 绝不删别人的锁；pnpm 子进程有 30 分钟总超时（超时杀进程树、记 `error`、释放锁）。另新增排查手册 `docs/troubleshooting.md` |
 | 0.1.39 | **0.1.x 与 0.2.x** | **Web 重启入口对旧版 dsh 可见**：按 dsh 版本自动选择设置槽位——`>= 0.2.3-alpha.3` 落到「设置 → 通用 → 更新」分组（原行为），`<= 0.2.2`（含 `0.2.2-rc.5`）落到通用列表；版本读不到时同样回退通用列表，因此任意版本至少有一行可见。两个槽位**结构上不会同时挂载**（不会出现两行）。新增受保护路由 `GET /dsh-daemon/client-info`（只回布尔值，不暴露版本号）。另修一条**从 0.1.30 一直潜伏**的测试时序断言：`restart-request` 里 `req2` 在 `done: healthy` 之后同步要求 `settled`，并发下会让发版门禁抖红（0.1.38 只修了同类中的 `held1`）|
@@ -645,6 +646,16 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.42 — `status` 区分 installed 与 loaded
+
+**现场**：`pnpm update` 把 profile 里的包升到 0.1.41 后没有重启，`dsh-daemon status` 打印 `Version: 0.1.41`，而同一段输出里的 `Web server: … (PID 7128) · up 11h 54m` 说明这个进程是升级前起的、跑的还是 0.1.40。于是「GUI 重启改走 launchd」这条新逻辑看起来已经生效，实际从 GUI 点重启仍走旧路径。`dsh-daemon update` 的 `up to date` 同理：只说明磁盘已最新。
+
+1. **运行时记录**：web 进程加载插件时写 `$DSH_HOME/daemon/.dsh-plugin-runtime.json` = `{version, pid, startedAt}`。版本在模块 `require` 时捕获（`LOADED_VERSION`），升级只改磁盘文件，带不动内存里的值 —— 这正是要显示的那一侧。
+2. **两处 status 共用一套判定**：`runtimeVersionLines(installed, runtime)` 是模块级自包含函数，生成 watchdog 时按 `Function.prototype.toString()` 注入，模板（`dsh-daemon status`）与插件（`dsh_daemon_status`）不会各写一套。
+3. **三态输出**：一致 → 仍是一行 `   Version: <v>`（旧输出不变）；不一致 → `   Version: <新> (installed)` + `   Loaded:  <旧> (web PID N, started <ISO>) — restart dsh web to apply <新>`；无记录 → `Loaded:  unknown …`，不猜。
+4. **兼容与清理**：≤0.1.41 的插件不写记录 ⇒ 一律 `unknown`，不会谎报；记录里的 pid 已死（web 崩过、还没重启）⇒ 退回 `unknown`；动态沙箱里没有 `require` ⇒ `LOADED_VERSION` 为 null，同样走 `unknown`；`uninstall` 把该文件列进状态清单一起删除。
+5. **文档**：README 中英各加一节「`status` 里的 installed 与 loaded」。
+
 ### v0.1.41 — macOS GUI 重启交由 launchd 执行（TCC 身份不再继承）
 
 **现场**（macOS 14.5，web 端口 3080）：给 node 补了「文稿」权限后，从 GUI 点重启，新 web 仍然读不到 `~/Documents`（permission denied）；
