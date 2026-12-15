@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.41 | **0.1.x 与 0.2.x** | **macOS 上 GUI 重启改由 launchd 执行，新 web 不再继承旧 web 的 TCC 身份**：过去 `spawnWatchdogRestart()` 在 web 进程里 `CP.spawn` 出 `watchdog --restart`，重启后的 web 是旧 web 的子孙进程，而 macOS 把「文稿 / 下载 / 完全磁盘访问」这类授权记在**责任进程**上 ⇒ 从 GUI 点重启后权限时有时无，终端 `dsh-daemon restart` 却正常。现在 darwin 优先 `launchctl submit` 一个 one-shot job（label 按 nonce 唯一），由 launchd 拉起 watchdog 执行重启。submit 的退出码不可信（实测不存在的程序也 exit 0），提交后用 `launchctl list <label>` 校验 ProgramArguments 含本次 nonce 并轮询 `PID`：探针超时/报错只标 `unverified` 且**不回退**，两次确认未注册才回退 native。请求文件可能被 resident watchdog 的 10s tick 抢先消费，故提交前先查 status，命中则报 `resident-watchdog` 或 `launchd:superseded`（都不重复提交）。Linux/Windows、`DSH_DAEMON_NO_SYSTEM=1`、launchctl 缺失、submit 失败仍走原有 native → shell 阶梯，顺序未动。真机（macOS 14.5）：新 web 的父进程是 launchd 名下的一次性 watchdog（PPID 1），`restart-status.spawn.mode=launchd:submit`，`~/Documents` 可读而 `~/Library/Mail` 由可读变 EPERM —— 身份确实换了 |
 | 0.1.40 | **0.1.x 与 0.2.x** | **Windows 上 `update --apply` 从这一版起才真正可用**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，旧实现把它原样烘焙成可执行文件、再用 `shell:true` 交给 `cmd`，而 `cmd` 不执行 `.ps1`（交给文件关联 ⇒ **记事本**），更新从未开始、锁却留在盘上。现在安装期优先取同目录 `pnpm.cmd`（无则记 `powershell:` 标记），运行期 `.cmd`/`.bat` 走 `cmd.exe /d /s /c` 且路径逐项加引号、`.ps1` 走 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`，**所有分支 `shell:false`**。同时**更新锁自愈**：不再只看文件存在——owner pid 已死立即回收、内容不可解析且超 60 分钟回收、存活则不抢占，释放前比对 token 绝不删别人的锁；pnpm 子进程有 30 分钟总超时（超时杀进程树、记 `error`、释放锁）。另新增排查手册 `docs/troubleshooting.md` |
 | 0.1.39 | **0.1.x 与 0.2.x** | **Web 重启入口对旧版 dsh 可见**：按 dsh 版本自动选择设置槽位——`>= 0.2.3-alpha.3` 落到「设置 → 通用 → 更新」分组（原行为），`<= 0.2.2`（含 `0.2.2-rc.5`）落到通用列表；版本读不到时同样回退通用列表，因此任意版本至少有一行可见。两个槽位**结构上不会同时挂载**（不会出现两行）。新增受保护路由 `GET /dsh-daemon/client-info`（只回布尔值，不暴露版本号）。另修一条**从 0.1.30 一直潜伏**的测试时序断言：`restart-request` 里 `req2` 在 `done: healthy` 之后同步要求 `settled`，并发下会让发版门禁抖红（0.1.38 只修了同类中的 `held1`）|
 | 0.1.38 | **0.1.x 与 0.2.x** | **只改测试与发版流水线，无运行时行为变化**：① `pluginless-health` 按 5 个观察窗口拆成独立文件（G/H/I/J/M），失败时直接指出**是哪个窗口**；② 测试 runner 新增 `--jobs N`（每文件一个子进程，输出按文件整块打印，锚点等待随并发缩放），`publish.yml` 按门禁切到 `--jobs 3` ⇒ 发版测试从 **9m31s 降到 3m41s**，真实 2 vCPU CI 实测 **3m26s**；③ 顺带修掉两条被并发照出来的既有 flake（`restart-request` 的 `settled` 断言与设计赛跑、慢名单夹具 500/250ms 在负载下反序）|
@@ -626,6 +627,27 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.41 — macOS GUI 重启交由 launchd 执行（TCC 身份不再继承）
+
+**现场**（macOS 14.5，web 端口 3080）：给 node 补了「文稿」权限后，从 GUI 点重启，新 web 仍然读不到 `~/Documents`（permission denied）；
+而终端执行 `dsh-daemon restart` 立刻正常。原因：`spawnWatchdogRestart()` 在 **web 进程内部** `CP.spawn` 出 `watchdog --restart`，
+执行重启的 watchdog 是旧 web 的子进程，新 web 于是继承旧 web 的 TCC「责任进程」身份；`detached: true` 只脱进程组，不改归属。
+
+1. **launchd 优先**：darwin 下 `launchctl submit -l com.deepseek-ai.dsh-restart-<nonce> -o/-e <watchdog.log> -- node watchdog.js --restart --from-request --nonce=<nonce>`，
+   argv 数组直传（无 shell 拼接），nonce 先过 `/^[A-Za-z0-9_-]{1,64}$/`；`/bin/launchctl` 兜底。
+2. **提交后验证**：submit 的退出码不可信（不存在的程序、无参数都 exit 0）。提交后用 `launchctl list <label>` 校验本次 nonce，并轮询 `PID`（约 1.2s）：
+   数字 status 0/113 才权威；超时/报错/空 listing → `launchd:submit` + `unverified`，**不回退**（避免两个 watchdog 抢同一次重启）；
+   两次明确未注册 → `launchd:unregistered` → 回退 native。
+3. **preemption 诚实状态**：请求文件可能被 resident watchdog 的 10s tick 先消费。提交前查 status：已被本次消费/已 settled → `resident-watchdog`（不提交、不回退）；
+   记录属于更新的 nonce → `launchd:superseded`（不回退）。
+4. **回退不变**：非 darwin、`DSH_DAEMON_NO_SYSTEM=1`、launchctl 不可用、submit 失败 → 原 native spawn → `pickShellLauncher`/`shellRestartCommand` 阶梯；
+   请求文件仍先落盘再 spawn，顺序未动；Linux（systemd）与 Windows（Task Scheduler）行为不变。
+5. **可观测**：`restart-status.spawn.mode` 新增 `launchd:submit` / `resident-watchdog` / `launchd:superseded`，回退附 `spawn.attempted`，未验证附 `spawn.unverified`。
+6. **真机证据**：受控重启（先 `SIGSTOP` resident watchdog 排除抢跑）后，新 web `7128` 的父进程 `7013` 是 `watchdog.js --restart --from-request --nonce=…` 且 PPID 1，
+   `spawn.mode=launchd:submit`；同二进制、同端口下 `~/Documents` OK、`~/Library/Mail` OK → **EPERM**。
+7. **已知限制**（README / `docs/troubleshooting.md` §6 已写）：launchd job 只继承 `HOME/PATH/SHELL/TMPDIR/USER`，经该路径重启的 web 会丢 `LANG`/代理/`DSH_*`；
+   job 退出后 label 残留在 `launchctl list`，下次提交前 best-effort 清扫；`install`/`doStart` 的 nohup resident watchdog 仍是旧身份（follow-up，遇到先 `dsh_daemon_reinstall`）。
+
 ### v0.1.40 — Windows 更新链路修复 + 更新锁自愈 + 排查手册
 
 **现场**（Windows，dsh 0.2.2-rc.5）：执行 `dsh-daemon update --apply` 时，系统**用记事本打开了 `pnpm.ps1`**，更新从未开始；
