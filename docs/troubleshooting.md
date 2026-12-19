@@ -326,9 +326,13 @@ token 永远进不了日志 ⇒ `.web-auth-url` 永远为空。
   # 浏览器打开那一行 → Ctrl+C → 重新交给 watchdog
   dsh-daemon start
   ```
-- **下一版起**：不再让 `Start-Process` 转写 stdout —— 改由一个生成的启动器
-  （`~/.dsh/daemon/dsh-web-launch.js`）自己打开日志、把**真实文件句柄**交给 `dsh web`，写 PID 后退出。
-  隐藏控制台不变（`dsh web` 仍继承它），token 行与崩溃输出都能落盘，`status` 随之恢复。
+- **0.1.44 起**：不再让 `Start-Process` 转写 stdout —— 改由一个生成的启动器
+  （`~/.dsh/daemon/dsh-web-launch.js`）自己打开日志、把**真实文件句柄**交给 `dsh web`、写 PID，
+  然后**驻留到 dsh web 退出**（它才是隐藏控制台的属主）。token 行与崩溃输出都能落盘，`status` 随之恢复。
+  > **0.1.43 的真机回归**：那一版启动器写完 PID 就 `exit(0)`，Windows 上隐藏控制台随之消失，
+  > dsh web 在几秒内**静默退出**——`dsh-web.log` 为空、端口不监听，而手动 `dsh web` 却能跑。
+  > 0.1.44 起启动器会自己记 `[launcher] pid … starting …` 与 `[launcher] dsh web exited (code=… signal=…)`，
+  > 这类静默死亡不会再留下一片空白。
   > 升级后**必须让 web 进程换代**才会捕获（`dsh-daemon restart`，或 GUI 里重启一次）：
   > 正在跑的旧进程不会再打印 token 行，不换代 `status` 仍会如实显示 `not captured yet`。
 
