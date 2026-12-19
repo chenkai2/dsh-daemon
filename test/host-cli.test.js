@@ -57,6 +57,18 @@ try {
   fs.writeFileSync(watchdogJs, "'use strict';\nconst GEN_VERSION = \"0.0.1\";\n// stale\n");
   const staleBytes = read(watchdogJs).length;
 
+  // State that describes ONE dsh web generation. `reinstall` = uninstall(keep
+  // config) + install: the token anchor and the start time must go together
+  // (otherwise status reports the previous generation's age), while the
+  // runtime marker must survive — the web process it names may still be running
+  // and uninstall only stops the watchdog.
+  const generationFiles = ['.dsh-web.started', '.dsh-web.logoffset', '.web-auth-url'];
+  const runtimeMarker = path.join(daemonDir, '.dsh-plugin-runtime.json');
+  fs.writeFileSync(path.join(daemonDir, '.dsh-web.started'), String(Date.now() - 3600_000));
+  fs.writeFileSync(path.join(daemonDir, '.dsh-web.logoffset'), JSON.stringify({ base: 0, started: Date.now() - 3600_000 }));
+  fs.writeFileSync(path.join(daemonDir, '.web-auth-url'), 'http://127.0.0.1:3080/?token=stale\n');
+  fs.writeFileSync(runtimeMarker, JSON.stringify({ version: '0.0.1', pid: process.pid, startedAt: new Date().toISOString() }));
+
   const env = Object.assign({}, process.env, {
     HOME: home,
     DSH_HOME: path.join(home, '.dsh'),
@@ -84,6 +96,15 @@ try {
       + (rewritten.match(/const GEN_VERSION = "([^"]+)"/) || [])[1] + ')');
   assert.ok(rewritten.includes('function webLauncherSource'),
     'the rewritten script must be the current template (win32 launcher included)');
+
+  for (const name of generationFiles) {
+    assert.ok(!fs.existsSync(path.join(daemonDir, name)),
+      'reinstall must clear the whole generation bookkeeping, still found ' + name
+        + ' (a leftover .dsh-web.started made status report the previous generation\'s uptime)');
+  }
+  assert.ok(fs.existsSync(runtimeMarker),
+    'reinstall must keep .dsh-plugin-runtime.json: the web process it names may still be running, '
+      + 'and status should report Loaded: <v> instead of degrading to unknown');
 
   // The wrapper must point at this offline host, on both platforms.
   const src = fs.readFileSync(path.join(root, 'lib', 'index.js'), 'utf8');
