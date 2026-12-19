@@ -469,6 +469,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   #
 | 一直报 `another update is in progress` | §3（陈旧更新锁；0.1.40 起自动回收） |
 | Windows 上 `update --apply` 弹出记事本打开 `pnpm.ps1` | §4（`.ps1` + `shell:true`；0.1.40 起改用 `.cmd` / `powershell -File`） |
 | `Watchdog: ⏳ not yet started` | §5（重新注册：`dsh-daemon reinstall`） |
+| Windows 上 `Web auth URL` 永远是 `not captured yet`（拿不到带 token 的链接） | §9（`Start-Process -RedirectStandardOutput` 的管道随 wrapper 退出而丢输出；≤0.1.42 手动起一次 `dsh web` 取 token） |
 
 提 issue 前请附上 [§7](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md#7-提交问题前请附上这些诊断信息) 列出的诊断输出。
 
