@@ -570,6 +570,7 @@ Quick index:
 | `another update is in progress` with nothing running | §3 (stale update lock; self-healing since 0.1.40) |
 | Windows `update --apply` opens `pnpm.ps1` in Notepad | §4 (`.ps1` + `shell:true`; fixed in 0.1.40) |
 | `Watchdog: not yet started` | §5 (`dsh-daemon reinstall`) |
+| Windows: `Web auth URL` stays `not captured yet` (no `?token=` link) | §9 (`Start-Process -RedirectStandardOutput` pumps a pipe that dies with the wrapper; on ≤0.1.42 run `dsh web` once by hand to get the token) |
 
 ## Verification
 
