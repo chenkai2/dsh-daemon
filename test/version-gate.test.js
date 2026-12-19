@@ -101,6 +101,14 @@ for (const call of spawnCalls) {
     'the launcher must let dsh web INHERIT the hidden console (windowsHide: false), not CREATE_NO_WINDOW');
   assert.ok(!launcherFn.includes('detached'),
     'the launcher must not detach dsh web (DETACHED_PROCESS strips the hidden console)');
+  // The 0.1.43 regression: the launcher exited right after the spawn and dsh web
+  // died with the hidden console it owned. It is the console anchor now.
+  assert.ok(!launcherFn.includes('child.unref()'),
+    'the launcher must stay attached to dsh web instead of unref-ing it (0.1.43 regression: exiting took the console with it)');
+  assert.ok(launcherFn.includes(String.raw`child.once(\'exit\'`),
+    'the launcher must follow the child and report its exit code');
+  assert.ok(launcherFn.includes(String.raw`note(\'pid \' + process.pid`),
+    'the launcher must log its own pid + command, so an empty web log cannot hide a silent death');
 }
 // The win32 web launch must use a hidden console (SW_HIDE), not windowsHide:
 assert.ok(src.includes("'Start-Process -FilePath '"),
