@@ -95,7 +95,8 @@ assert.ok(tpl.includes('seedWebAuth(ver, webLogBase);'),
 // seedWebAuth must skip pre-token dsh entirely (compat: old dsh never pops)
 assert.ok(tpl.includes('!dshTokenAuthSupported(ver)'),
   'seedWebAuth must early-return for pre-token dsh');
-// win32 truncation fallback (Start-Process overwrites the log)
+// truncation fallback (win32 recreates the log per run; any external
+// recreation also shows up as size < base)
 assert.ok(tpl.includes('st.size < base ? 0 : base'),
   'poll must fall back to the whole file when the log was truncated (win32)');
 // the token URL is persisted for headless/manual access, gated by OPEN_BROWSER

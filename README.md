@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.43 | **0.1.x 与 0.2.x** | **Windows 上终于拿得到带 token 的登录链接**：win32 为了给 dsh web 一个隐藏控制台，一直用 `Start-Process … -RedirectStandardOutput <dsh-web.log>` 拉起它；而 PowerShell 的这个重定向是「匿名管道 + 自己转写」，wrapper 在 `Start-Process` 一返回就退出、读端随之消失 ⇒ 之后 dsh web 的所有输出都被丢弃。dsh web 的 token 行（`dsh web: http://…?token=…`）恰好只在插件 loader settle 之后才打印 ⇒ 永远进不了日志、`.web-auth-url` 永远为空、`status` 恒为 `not captured yet`（两台 Windows、0.1.42 必现，服务器本身健康；POSIX 一直用真实文件句柄，所以不受影响）。现在由生成的 `dsh-web-launch.js` 启动器自己打开日志、把**真实文件句柄**交给 dsh web（继承那个隐藏控制台）、写 PID 后退出；watchdog 与插件 `start` 两处 win32 启动点统一走它，日志轮转改在 node 里做（本代 anchor 恒为 0）。顺带修：`start` 启动前建 profile 目录并等启动器写出 PID，不再「Start-Process 返回 0 就报已启动」；被拒绝的启动（entry 不是 JS）不再先毁掉上一代日志；Start-Process wrapper 的 stderr 落 `watchdog.log`。macOS / Linux 行为未变 |
 | 0.1.42 | **0.1.x 与 0.2.x** | **`status` 分开报告 installed 与 loaded，升级未重启不再谎报「已是新版」**：升级 profile 里的包之后、重启 dsh web 之前，磁盘已经是新版本，运行中的 web 仍在执行旧代码；过去只读磁盘 `package.json`，于是 `Version: 0.1.41` 让人以为新逻辑（例如 GUI 重启改走 launchd）已经生效。现在 web 进程加载插件时写 `$DSH_HOME/daemon/.dsh-plugin-runtime.json`（版本 / PID / 启动时间），两处 status（生成的 `watchdog.js --status` 与 `dsh_daemon_status`）共用同一个 `runtimeVersionLines()` 判定：一致时仍只打印一行 `Version: <v>`；不一致时 `Version: <新> (installed)` + `Loaded:  <旧> (web PID N, started <ISO>) — restart dsh web to apply <新>`；读不到记录（更早版本或 web 未加载插件）时 `Loaded: unknown`，不猜。判定函数按 `Function.prototype.toString()` 注入生成物，模板与插件不会各写一套；`uninstall` 一并清理该记录 |
 | 0.1.41 | **0.1.x 与 0.2.x** | **macOS 上 GUI 重启改由 launchd 执行，新 web 不再继承旧 web 的 TCC 身份**：过去 `spawnWatchdogRestart()` 在 web 进程里 `CP.spawn` 出 `watchdog --restart`，重启后的 web 是旧 web 的子孙进程，而 macOS 把「文稿 / 下载 / 完全磁盘访问」这类授权记在**责任进程**上 ⇒ 从 GUI 点重启后权限时有时无，终端 `dsh-daemon restart` 却正常。现在 darwin 优先 `launchctl submit` 一个 one-shot job（label 按 nonce 唯一），由 launchd 拉起 watchdog 执行重启。submit 的退出码不可信（实测不存在的程序也 exit 0），提交后用 `launchctl list <label>` 校验 ProgramArguments 含本次 nonce 并轮询 `PID`：探针超时/报错只标 `unverified` 且**不回退**，两次确认未注册才回退 native。请求文件可能被 resident watchdog 的 10s tick 抢先消费，故提交前先查 status，命中则报 `resident-watchdog` 或 `launchd:superseded`（都不重复提交）。Linux/Windows、`DSH_DAEMON_NO_SYSTEM=1`、launchctl 缺失、submit 失败仍走原有 native → shell 阶梯，顺序未动。真机（macOS 14.5）：新 web 的父进程是 launchd 名下的一次性 watchdog（PPID 1），`restart-status.spawn.mode=launchd:submit`，`~/Documents` 可读而 `~/Library/Mail` 由可读变 EPERM —— 身份确实换了 |
 | 0.1.40 | **0.1.x 与 0.2.x** | **Windows 上 `update --apply` 从这一版起才真正可用**：`where pnpm` 常返回 PowerShell 版 `pnpm.ps1`，旧实现把它原样烘焙成可执行文件、再用 `shell:true` 交给 `cmd`，而 `cmd` 不执行 `.ps1`（交给文件关联 ⇒ **记事本**），更新从未开始、锁却留在盘上。现在安装期优先取同目录 `pnpm.cmd`（无则记 `powershell:` 标记），运行期 `.cmd`/`.bat` 走 `cmd.exe /d /s /c` 且路径逐项加引号、`.ps1` 走 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`，**所有分支 `shell:false`**。同时**更新锁自愈**：不再只看文件存在——owner pid 已死立即回收、内容不可解析且超 60 分钟回收、存活则不抢占，释放前比对 token 绝不删别人的锁；pnpm 子进程有 30 分钟总超时（超时杀进程树、记 `error`、释放锁）。另新增排查手册 `docs/troubleshooting.md` |
@@ -469,6 +470,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/dsh-daemon/ui   #
 | 一直报 `another update is in progress` | §3（陈旧更新锁；0.1.40 起自动回收） |
 | Windows 上 `update --apply` 弹出记事本打开 `pnpm.ps1` | §4（`.ps1` + `shell:true`；0.1.40 起改用 `.cmd` / `powershell -File`） |
 | `Watchdog: ⏳ not yet started` | §5（重新注册：`dsh-daemon reinstall`） |
+| Windows 上 `Web auth URL` 永远是 `not captured yet`（拿不到带 token 的链接） | §9（`Start-Process -RedirectStandardOutput` 的管道随 wrapper 退出而丢输出；≤0.1.42 手动起一次 `dsh web` 取 token） |
 
 提 issue 前请附上 [§7](https://github.com/chenkai2/dsh-daemon/blob/main/docs/troubleshooting.md#7-提交问题前请附上这些诊断信息) 列出的诊断输出。
 
@@ -646,6 +648,32 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.43 — Windows 拿得到带 token 的登录链接
+
+**现场**（Windows，两台，dsh-daemon 0.1.42）：watchdog 正常、`Web server: ✅ healthy … · up 1d`，但 `Web auth URL` 永远是
+`⏳ not captured yet`，`.web-auth-url` 不存在，浏览器拿不到带 `?token=` 的链接（`/` 401）。
+
+**根因**：win32 为了给 dsh web 一个隐藏控制台，用 `Start-Process … -WindowStyle Hidden -RedirectStandardOutput <dsh-web.log>` 拉起它。
+PowerShell 的 `-RedirectStandardOutput` 是**匿名管道 + 自己转写**，而 wrapper 在 `Start-Process` 返回后立刻退出（没有 `-Wait`）——
+读端随之消失，此后 dsh web 写的每一个字节都被丢弃。而 token 行是在**插件 loader settle 之后**才打印的，必然晚于 wrapper 退出。
+POSIX 一直把真实文件句柄 append 给子进程，所以只有 Windows 丢；README 里也一直写着 Windows「尚未在真实机器上验证」。
+
+1. **启动器接管 stdout**：新增 `webLauncherSource()`，每次启动生成 `$DSH_HOME/daemon/dsh-web-launch.js`：它自己 `open(log,'a')`、
+   以该 fd 作为 dsh web 的 stdout+stderr、`windowsHide:false`（**继承**启动器那个隐藏控制台，不是 CREATE_NO_WINDOW）、
+   写 PID 后 `process.exit(0)`。子进程此后直接往文件写，与启动器生死无关。
+2. **两处 win32 启动点统一**：watchdog 的 `doLaunch()` 与插件 `start` 都走启动器；日志轮转改在 node 里做（`web.log → web.log.1`），
+   本代 anchor 恒为 0，不再依赖「size < base 猜截断」。
+3. **CR 收口的三个实现问题**：`start` 现在先建 profile 目录、清掉上一代 pid，并**等启动器写出 PID（8s）**才算成功，
+   不再「`Start-Process` 返回 0 就报已启动」；`currentDshBin()` 与「entry 必须是 JS」的校验提到轮转**之前**，被拒绝的启动不再毁掉上一代日志；
+   Start-Process wrapper 的 stderr 由 `stdio:'ignore'` 改为 pipe 捕获、写进 `watchdog.log`（daemon 自己的错误不该塞 web 日志）。
+4. **可观测**：`dsh-web.log` 里重新能看到 `dsh web: …`、插件告警与崩溃输出；`status` 的 `Web auth URL` 能标成
+   `(valid while this web process runs)`。
+5. **升级须知**：升级后必须让 web 进程**换代**（`dsh-daemon restart`，或 GUI 里重启一次）才会捕获 —— 正在跑的旧进程不会再打印 token 行。
+6. **用例**：`test/web-launcher.test.js` 用真实子进程钉住「启动器退出之后打印的输出仍落盘」（旧管道方案必丢），
+   `test/version-gate.test.js` 断言任何启动路径都不得再出现 `-RedirectStandardOutput`；`npm run test:ci` 31 个文件全过。
+7. **已知限制**：隐藏控制台靠「dsh web 继承启动器的控制台、控制台按引用计数不被销毁」，这是 Windows 语义，CI 与 macOS 无法执行验证；
+   真机上要顺带确认工具类子进程没有弹出黑框。
+
 ### v0.1.42 — `status` 区分 installed 与 loaded
 
 **现场**：`pnpm update` 把 profile 里的包升到 0.1.41 后没有重启，`dsh-daemon status` 打印 `Version: 0.1.41`，而同一段输出里的 `Web server: … (PID 7128) · up 11h 54m` 说明这个进程是升级前起的、跑的还是 0.1.40。于是「GUI 重启改走 launchd」这条新逻辑看起来已经生效，实际从 GUI 点重启仍走旧路径。`dsh-daemon update` 的 `up to date` 同理：只说明磁盘已最新。

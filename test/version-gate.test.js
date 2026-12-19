@@ -81,8 +81,26 @@ const tpl = src.slice(tplStart, tplEnd);
 const spawnCalls = tpl.match(/CP\.(?:spawn|execFileSync)\([^;]*?\)/g) || [];
 assert.ok(spawnCalls.length >= 7, 'expected >=7 spawn/execFileSync calls in the template, got ' + spawnCalls.length);
 for (const call of spawnCalls) {
+  // (The launcher's own spawn lives at module scope, not in this template
+  // slice; it must use windowsHide: false and is asserted separately below.)
   assert.ok(call.includes('windowsHide: true'),
     'spawn/execFileSync call must set windowsHide: true (black console boxes on Windows): ' + call);
+}
+{
+  // The launcher body lives at module scope (the template only inlines its
+  // SOURCE via toString()), so this one is read from the whole file.
+  const fnStart = src.indexOf('function webLauncherSource');
+  const fnEnd = src.indexOf('// ---- pnpm global bin shims', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, 'webLauncherSource() not found at module scope');
+  const launcherFn = src.slice(fnStart, fnEnd);
+  assert.strictEqual((launcherFn.match(/CP\.spawn\(/g) || []).length, 1,
+    'the launcher must spawn dsh web exactly once');
+  assert.ok(launcherFn.includes('CP.spawn(CFG.node, CFG.args'),
+    'the launcher must spawn the configured dsh entry');
+  assert.ok(launcherFn.includes('windowsHide: false'),
+    'the launcher must let dsh web INHERIT the hidden console (windowsHide: false), not CREATE_NO_WINDOW');
+  assert.ok(!launcherFn.includes('detached'),
+    'the launcher must not detach dsh web (DETACHED_PROCESS strips the hidden console)');
 }
 // The win32 web launch must use a hidden console (SW_HIDE), not windowsHide:
 assert.ok(src.includes("'Start-Process -FilePath '"),
@@ -102,13 +120,55 @@ for (const call of wrapperSpawns) {
   assert.ok(!call.includes('detached'),
     'powershell spawn must not use detached (DETACHED_PROCESS hangs Start-Process): ' + call);
 }
-// The win32 web log is rotated before the fresh run: Start-Process redirects
-// with overwrite semantics, so the previous generation is kept as web.log.1
-// (bounded: current + one previous run; previous crash output survives).
-assert.ok(src.includes('Move-Item -Force'),
-  'win32 launch should rotate web.log -> web.log.1 before Start-Process');
-assert.ok(src.includes("WEB_LOG + \\'.1\\'"),
-  'rotation target should be web.log.1');
+// The win32 web log is rotated before the fresh run, in NODE (not PowerShell):
+// the launcher hands dsh web a real file handle, so this process owns the
+// rotation and the run anchor is 0 by construction.
+// String.raw: the expected text contains backslash-quote, which is how the
+// generated sources spell a single quote inside their own string literals.
+assert.ok(src.includes(String.raw`FS.renameSync(WEB_LOG, WEB_LOG + \'.1\')`),
+  'win32 launch should rotate web.log -> web.log.1 before the launcher runs');
+assert.ok(!tpl.includes('Move-Item -Force'),
+  'the generated watchdog must rotate the web log itself, not through PowerShell');
+// The one-shot CLI start path still rotates with a plain PowerShell command —
+// that is fine (no Start-Process, no pipe): what matters is that it must do
+// the same rotation before it launches, and never redirect stdout.
+assert.ok(src.includes("Move-Item -Force"),
+  'the CLI start path should rotate the web log too (one generation kept)');
+
+// REGRESSION (Windows: `status` said "Web auth URL: not captured yet" for
+// ever): Start-Process must never be asked to redirect dsh web's stdout.
+// PowerShell implements -RedirectStandardOutput with an anonymous pipe it pumps
+// itself and exits as soon as Start-Process returns, so every later write is
+// dropped — and dsh web prints its launch-token line only after the plugin
+// loader settles. dsh web gets a real file handle from a generated launcher
+// instead (see test/web-launcher.test.js for the behavioural proof).
+const redirectCode = src.split('\n').filter((line) => {
+  if (!line.includes('RedirectStandardOutput')) return false;
+  // Comment lines mention the parameter on purpose (they explain the bug);
+  // template comment lines are emitted as <indent>'<indent>// … strings.
+  const t = line.trim().replace(/^'/, '').trim();
+  return !t.startsWith('//');
+});
+assert.deepStrictEqual(redirectCode, [],
+  'no launch path may use Start-Process -RedirectStandardOutput (its pipe dies with the wrapper, dropping the token line):\n' + redirectCode.join('\n'));
+assert.ok(src.includes('const WEB_LAUNCHER = PATH.join(STATE_DIR, ' + String.fromCharCode(92) + "'dsh-web-launch.js" + String.fromCharCode(92) + "')"),
+  'the win32 launcher must have its own generated path under the state dir');
+assert.ok(src.includes('FS.writeFileSync(WEB_LAUNCHER, webLauncherSource('),
+  'the win32 launch must write the launcher before Start-Process');
+assert.ok(src.includes('webLauncherSource.toString()'),
+  'the template must inline the SAME launcher generator the plugin uses');
+assert.ok(src.includes('psq(PATH.basename(WEB_LAUNCHER))'),
+  'Start-Process must get a bare launcher name (it does not re-quote -ArgumentList on PS 5.1)');
+assert.ok(src.includes('cwd: launcherDir'),
+  'the powershell wrapper must run in the state dir so the bare launcher name resolves');
+// The launcher itself: real file handle, append mode, then it exits.
+assert.ok(src.includes(String.raw`fd = FS.openSync(CFG.log, \'a\')`),
+  'launcher must open the web log itself (append, real handle)');
+const launcherStdio = String.raw`stdio: fd >= 0 ? [\'ignore\', fd, fd] : \'ignore\'`;
+assert.ok(src.includes(launcherStdio),
+  'launcher must pass the file handle as dsh web stdout+stderr: ' + launcherStdio);
+assert.ok(src.includes('FS.writeFileSync(CFG.pid'),
+  'launcher must write the PID file itself (Start-Process -PassThru is gone)');
 
 // The `dsh web` launch must never inherit the operator's launch directory as
 // its cwd. A daemon started from a git checkout / monorepo / $HOME otherwise
@@ -122,11 +182,13 @@ assert.ok(!src.includes("const WEB_CWD = '.'") && !src.includes('const WEB_CWD =
 assert.ok(src.includes('FS.mkdirSync(WEB_CWD, { recursive: true })'),
   'launch should create the working directory before spawning (ENOENT otherwise)');
 const cwdSpawns = spawnCalls.filter((call) => call.includes('cwd: WEB_CWD'));
-assert.strictEqual(cwdSpawns.length, 2,
-  'both dsh web launches (posix child + win32 powershell wrapper) must pass cwd: WEB_CWD, got ' + cwdSpawns.length);
-assert.ok(cwdSpawns.some((call) => call.includes('process.execPath, args') && call.includes('detached: true')),
+assert.strictEqual(cwdSpawns.length, 1,
+  'the posix dsh web launch must be the only spawn with cwd: WEB_CWD, got ' + cwdSpawns.length);
+assert.ok(cwdSpawns[0].includes('process.execPath, args') && cwdSpawns[0].includes('detached: true'),
   'the posix dsh web launch must pass cwd: WEB_CWD');
-assert.ok(cwdSpawns.some((call) => call.includes('powershell.exe') && call.includes('ps],')),
-  'the win32 launch wrapper must pass cwd: WEB_CWD (Start-Process inherits it)');
+// win32: the launcher sets dsh web's cwd (WEB_CWD is baked into its config),
+// while the wrapper runs in the state dir so the bare launcher name resolves.
+assert.ok(src.includes('cwd: WEB_CWD })'),
+  'the win32 launch must bake WEB_CWD into the launcher config');
 
 console.log(`version-gate tests passed (${cases.length} versionGte cases + template wiring)`);

@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.43 | **0.1.x and 0.2.x** | **Windows can finally get the `?token=` login link**: to give dsh web a hidden console, win32 launched it with `Start-Process … -RedirectStandardOutput <dsh-web.log>`. PowerShell implements that redirect as an anonymous pipe it pumps itself, and the wrapper exits as soon as `Start-Process` returns (no `-Wait`), so the read end dies and every later byte dsh web writes is dropped. The token line (`dsh web: http://…?token=…`) is printed only AFTER the plugin loader settles, i.e. always too late: it never reached the log, `.web-auth-url` stayed empty and `status` said `not captured yet` forever (two Windows machines, 0.1.42, while the server itself was healthy; POSIX always appended through a real file handle, which is why only Windows lost it). A generated `dsh-web-launch.js` now opens the log itself, hands dsh web a **real file handle** (which inherits the hidden console), records the PID and exits; both win32 launch sites (watchdog and the plugin's `start`) use it, and log rotation moved into node (the generation anchor is 0 by construction). Also fixed: `start` creates the profile directory and waits for the launcher's PID file before claiming success (no more "`Start-Process` returned 0 => launched"), a refused launch (entry is not JavaScript) no longer destroys the previous generation's log first, and the Start-Process wrapper's stderr goes to `watchdog.log`. macOS / Linux behaviour is unchanged |
 | 0.1.42 | **0.1.x and 0.2.x** | **`status` now reports installed and loaded separately, so an un-restarted upgrade can no longer pass for live**: after upgrading the profile package but before restarting dsh web, the disk already holds the new version while the running web keeps executing the old code; status used to read only the on-disk `package.json`, so `Version: 0.1.41` made it look as if new behaviour (e.g. GUI restarts going through launchd) was already active. The web now writes `$DSH_HOME/daemon/.dsh-plugin-runtime.json` (version / PID / start time) when it loads the plugin, and both status surfaces (the generated `watchdog.js --status` and `dsh_daemon_status`) share one `runtimeVersionLines()` rule: identical => the old single `Version: <v>` line; different => `Version: <new> (installed)` plus `Loaded:  <old> (web PID N, started <ISO>) — restart dsh web to apply <new>`; no record (older plugin, or the web has not loaded it) => `Loaded: unknown` instead of guessing. The rule is injected into the generated script via `Function.prototype.toString()`, so the two sides cannot drift, and `uninstall` removes the record with the rest of the state |
 | 0.1.41 | **0.1.x and 0.2.x** | **On macOS a GUI restart now runs through launchd, so the new web no longer inherits the old web's TCC identity**: `spawnWatchdogRestart()` used to `CP.spawn` `watchdog --restart` from inside the web process, making the restarted web a descendant of the old one; macOS records Files-and-Folders/Full-Disk-Access grants against the **responsible process**, so permissions after a GUI restart were a lottery while a terminal `dsh-daemon restart` worked. On darwin we now prefer `launchctl submit` of a one-shot job (label keyed by nonce) so launchd owns the watchdog that performs the restart. submit's exit code is untrustworthy (a nonexistent program also exits 0), so after submitting we verify the label's ProgramArguments contain this nonce and poll `PID`; a probe timeout only marks `unverified` and does **not** fall back, while two confirmed misses report `launchd:unregistered` and fall back to native. A request file can be consumed first by the resident watchdog's 10s tick, so status is checked before submitting (`resident-watchdog` / `launchd:superseded`, neither resubmits). Linux/Windows, `DSH_DAEMON_NO_SYSTEM=1`, a missing launchctl and a failed submit all keep the original native → shell ladder, order unchanged. On real hardware (macOS 14.5) the restarted web's parent is the launchd-owned one-shot watchdog (PPID 1), `restart-status.spawn.mode=launchd:submit`, `~/Documents` stays readable while `~/Library/Mail` flips from readable to EPERM — the identity really did change |
 | 0.1.40 | **0.1.x and 0.2.x** | **On Windows, `update --apply` only truly works from this version**: `where pnpm` usually returns the PowerShell script `pnpm.ps1`; the old code baked it as an executable and handed it to `cmd` via `shell:true`, and `cmd` does not execute `.ps1` (it opens the file association => **Notepad**), so the update never started while the lock stayed behind. Now install-time resolution prefers a sibling `pnpm.cmd` (or records a `powershell:` marker), and at run time `.cmd`/`.bat` go through `cmd.exe /d /s /c` with per-token quoting, `.ps1` goes through `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`, and **every branch is `shell:false`**. The update lock is also self-healing: no longer `existsSync`-only — a dead owner pid is reclaimed at once, unreadable content older than 60 minutes is reclaimed, a live owner is never preempted, and release compares the token so it never deletes someone else's lock; pnpm gets a 30-minute total timeout (kill the tree, record `error`, release the lock). Adds the `docs/troubleshooting.md` manual as well |
@@ -570,6 +571,7 @@ Quick index:
 | `another update is in progress` with nothing running | §3 (stale update lock; self-healing since 0.1.40) |
 | Windows `update --apply` opens `pnpm.ps1` in Notepad | §4 (`.ps1` + `shell:true`; fixed in 0.1.40) |
 | `Watchdog: not yet started` | §5 (`dsh-daemon reinstall`) |
+| Windows: `Web auth URL` stays `not captured yet` (no `?token=` link) | §9 (`Start-Process -RedirectStandardOutput` pumps a pipe that dies with the wrapper; on ≤0.1.42 run `dsh web` once by hand to get the token) |
 
 ## Verification
 
@@ -777,6 +779,36 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.43 — the `?token=` login link reaches Windows
+
+**Field report** (Windows, two machines, dsh-daemon 0.1.42): the watchdog was fine and `Web server: ✅ healthy … · up 1d`, but
+`Web auth URL` stayed `⏳ not captured yet`, `.web-auth-url` did not exist, and the browser could not get the `?token=` link (`/` 401).
+
+**Root cause**: win32 launched dsh web through `Start-Process … -WindowStyle Hidden -RedirectStandardOutput <dsh-web.log>` to give it a
+hidden console. PowerShell's `-RedirectStandardOutput` is an anonymous pipe it pumps itself, and the wrapper exits as soon as
+`Start-Process` returns (no `-Wait`) — the read end dies with it, so every byte written afterwards is dropped. The token line is printed
+only after the plugin loader settles, always after the wrapper is gone. POSIX has always appended to a real file handle, which is why
+only Windows lost it; the READMEs had said from the start that Windows was never verified on a real machine.
+
+1. **The launcher owns stdout**: `webLauncherSource()` generates `$DSH_HOME/daemon/dsh-web-launch.js` at every launch. It opens the log
+   (`'a'`), passes that fd as dsh web's stdout+stderr, uses `windowsHide: false` (so the child **inherits** the launcher's hidden console
+   instead of getting CREATE_NO_WINDOW), writes the PID and exits. From then on the child writes to the file directly, independent of the launcher.
+2. **Both win32 launch sites** (the watchdog's `doLaunch()` and the plugin's `start`) use it; log rotation moved into node
+   (`web.log → web.log.1`) and the generation anchor is 0 by construction, so nothing depends on guessing truncation via `size < base`.
+3. **Three review findings fixed**: `start` now creates the profile directory, clears the previous PID and waits for the launcher's PID
+   file (8s) before claiming success; `currentDshBin()` and the "entry must be JavaScript" check moved *before* rotation, so a refused
+   launch no longer destroys the previous generation's log; the Start-Process wrapper's stderr is captured through a pipe into
+   `watchdog.log` instead of being ignored.
+4. **Observability**: `dsh-web.log` shows `dsh web: …`, plugin warnings and crash output again, and `status` can report the URL as
+   `(valid while this web process runs)`.
+5. **Upgrade note**: a new web generation is required (`dsh-daemon restart`, or one restart from the GUI) — the running process will
+   never print its token line again.
+6. **Tests**: `test/web-launcher.test.js` pins "output printed after the launcher exited still reaches the log" with a real child process
+   (a pipe pump necessarily loses it), `test/version-gate.test.js` forbids `-RedirectStandardOutput` on any launch path, and
+   `npm run test:ci` passes all 31 files.
+7. **Known limit**: the hidden console rests on "dsh web inherits the launcher's console, which survives by refcount" — Windows semantics
+   that CI and macOS cannot execute; a real machine should also confirm tool child processes do not flash console windows.
+
 ### v0.1.42 — `status` distinguishes installed from loaded
 
 **Field report**: after `pnpm update` moved the profile package to 0.1.41 without a restart, `dsh-daemon status` printed `Version: 0.1.41` while the same output said `Web server: … (PID 7128) · up 11h 54m` — that process started before the upgrade and was still running 0.1.40. So "GUI restarts go through launchd" looked active while the GUI still took the old path. `dsh-daemon update`'s `up to date` says the same thing: the disk is current, not the running code.

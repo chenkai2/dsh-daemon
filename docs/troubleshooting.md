@@ -290,7 +290,54 @@ Get-ChildItem "$env:APPDATA\npm\pnpm.*" | Select-Object Name
 | 多 profile 共用一个状态目录 | `$DSH_HOME/daemon` 是共享的；不同 profile 的 daemon 不要同时启停 |
 | 旧 watchdog 没有请求文件协议 | 升级后首次运行前，`/dsh-daemon/restart` 回 `202` 但带 `fallback:false`，UI 提示「结果未知 + reinstall」 |
 
-## 9. 相关文档
+---
+
+## 9. Windows：`status` 一直是 `Web auth URL: ⏳ not captured yet`
+
+**现象**：Windows 上 watchdog 正常、`Web server: ✅ healthy … up 1d`，但 `Web auth URL` 永远是
+`⏳ not captured yet`；`~/.dsh/daemon/.web-auth-url` 不存在，浏览器因此也拿不到带 `?token=` 的
+登录链接（`/` 会 401）。macOS / Linux 没这个问题。
+
+**怎么判断**（两条都成立就是本 bug）：
+
+```powershell
+# 1) web 日志里没有 token 行
+Select-String -Path "$env:USERPROFILE\.dsh\logs\dsh-web.log" -Pattern "dsh web: http"
+#    （多半还会发现这个日志几乎/完全为空）
+
+# 2) 状态文件缺失
+dir "$env:USERPROFILE\.dsh\daemon\.web-auth-url"
+```
+
+**根因**（≤ 0.1.42）：Win32 上 `dsh web` 是用
+`Start-Process … -WindowStyle Hidden -RedirectStandardOutput <dsh-web.log>` 拉起的（需要**隐藏控制台**，
+否则它自己的子进程会弹出黑框）。但 PowerShell 的 `-RedirectStandardOutput` 是**匿名管道 + 自己转写**：
+wrapper 在 `Start-Process` 一返回就退出，读端随之消失，**此后 dsh web 的所有输出都被丢弃**。
+而 dsh web 的 token 行是在**插件 loader settle 之后**才打印的 —— 必然晚于 wrapper 退出 ⇒
+token 永远进不了日志 ⇒ `.web-auth-url` 永远为空。
+（POSIX 是用真实文件句柄 append，所以只有 Windows 丢。）
+
+**处置**：
+
+- **≤ 0.1.42**：临时绕过 —— 停掉托管的 web，手动前台起一次，把终端里打印的 `dsh web: …?token=…` 打开（种 30 天 cookie），再交回 watchdog：
+  ```powershell
+  dsh-daemon stop
+  dsh web --port 3080          # 终端里会打印 dsh web: http://127.0.0.1:3080/?token=…
+  # 浏览器打开那一行 → Ctrl+C → 重新交给 watchdog
+  dsh-daemon start
+  ```
+- **下一版起**：不再让 `Start-Process` 转写 stdout —— 改由一个生成的启动器
+  （`~/.dsh/daemon/dsh-web-launch.js`）自己打开日志、把**真实文件句柄**交给 `dsh web`，写 PID 后退出。
+  隐藏控制台不变（`dsh web` 仍继承它），token 行与崩溃输出都能落盘，`status` 随之恢复。
+  > 升级后**必须让 web 进程换代**才会捕获（`dsh-daemon restart`，或 GUI 里重启一次）：
+  > 正在跑的旧进程不会再打印 token 行，不换代 `status` 仍会如实显示 `not captured yet`。
+
+**验证**：`Web auth URL: http://127.0.0.1:<port>/?token=… (valid while this web process runs)`，
+且 `~/.dsh/daemon/.web-auth-url` 存在；`dsh-web.log` 里有 `dsh web: …` 一行。
+
+---
+
+## 10. 相关文档
 
 - 仓库 [README](../README.md)：安装、架构、状态文件表、版本变更。
 - 重启协议与就绪判据：README「Web 里的重启入口」小节。
