@@ -81,10 +81,8 @@ const tpl = src.slice(tplStart, tplEnd);
 const spawnCalls = tpl.match(/CP\.(?:spawn|execFileSync)\([^;]*?\)/g) || [];
 assert.ok(spawnCalls.length >= 7, 'expected >=7 spawn/execFileSync calls in the template, got ' + spawnCalls.length);
 for (const call of spawnCalls) {
-  // The win32 web launcher is the one deliberate exception: dsh web must
-  // INHERIT the hidden console the launcher owns (windowsHide would mean
-  // CREATE_NO_WINDOW and take it away). Asserted separately below.
-  if (call.includes('CFG.node')) continue;
+  // (The launcher's own spawn lives at module scope, not in this template
+  // slice; it must use windowsHide: false and is asserted separately below.)
   assert.ok(call.includes('windowsHide: true'),
     'spawn/execFileSync call must set windowsHide: true (black console boxes on Windows): ' + call);
 }
@@ -125,7 +123,9 @@ for (const call of wrapperSpawns) {
 // The win32 web log is rotated before the fresh run, in NODE (not PowerShell):
 // the launcher hands dsh web a real file handle, so this process owns the
 // rotation and the run anchor is 0 by construction.
-assert.ok(src.includes('FS.renameSync(WEB_LOG, WEB_LOG + ' + String.fromCharCode(92) + "'.1" + String.fromCharCode(92) + "')"),
+// String.raw: the expected text contains backslash-quote, which is how the
+// generated sources spell a single quote inside their own string literals.
+assert.ok(src.includes(String.raw`FS.renameSync(WEB_LOG, WEB_LOG + \'.1\')`),
   'win32 launch should rotate web.log -> web.log.1 before the launcher runs');
 assert.ok(!tpl.includes('Move-Item -Force'),
   'the generated watchdog must rotate the web log itself, not through PowerShell');
@@ -162,10 +162,11 @@ assert.ok(src.includes('psq(PATH.basename(WEB_LAUNCHER))'),
 assert.ok(src.includes('cwd: launcherDir'),
   'the powershell wrapper must run in the state dir so the bare launcher name resolves');
 // The launcher itself: real file handle, append mode, then it exits.
-assert.ok(src.includes('fd = FS.openSync(CFG.log, ' + String.fromCharCode(92) + "'a" + String.fromCharCode(92) + "')"),
+assert.ok(src.includes(String.raw`fd = FS.openSync(CFG.log, \'a\')`),
   'launcher must open the web log itself (append, real handle)');
-assert.ok(src.includes('stdio: fd >= 0 ? [', ) && src.includes('fd, fd] : ' + String.fromCharCode(92) + "'ignore" + String.fromCharCode(92) + "'"),
-  'launcher must pass the file handle as dsh web stdout+stderr');
+const launcherStdio = String.raw`stdio: fd >= 0 ? [\'ignore\', fd, fd] : \'ignore\'`;
+assert.ok(src.includes(launcherStdio),
+  'launcher must pass the file handle as dsh web stdout+stderr: ' + launcherStdio);
 assert.ok(src.includes('FS.writeFileSync(CFG.pid'),
   'launcher must write the PID file itself (Start-Process -PassThru is gone)');
 
@@ -189,7 +190,5 @@ assert.ok(cwdSpawns[0].includes('process.execPath, args') && cwdSpawns[0].includ
 // while the wrapper runs in the state dir so the bare launcher name resolves.
 assert.ok(src.includes('cwd: WEB_CWD })'),
   'the win32 launch must bake WEB_CWD into the launcher config');
-assert.ok(src.includes('cwd: launcherDir'),
-  'the win32 powershell wrapper must run in the launcher directory');
 
 console.log(`version-gate tests passed (${cases.length} versionGte cases + template wiring)`);

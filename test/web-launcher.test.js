@@ -13,7 +13,7 @@
 // that moment is dropped. dsh web prints its launch-token line
 // (`dsh web: http://…?token=…`) only AFTER the plugin loader settles — long
 // after the wrapper is gone — so the token never reached dsh-web.log, and
-// `.web-auth-url` was never written. macОS/Linux append the child's stdout
+// `.web-auth-url` was never written. macOS/Linux append the child's stdout
 // with a real file handle, which is why only Windows lost it.
 //
 // The fix is a generated launcher (webLauncherSource) that opens the log
