@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.44 | **0.1.x 与 0.2.x** | **修 0.1.43 在 Windows 上把 dsh web 带崩**：0.1.43 的启动器 spawn 完 dsh web、写完 PID 就 `exit(0)`，而**隐藏控制台属于启动器进程** ⇒ 启动器一退控制台消失，dsh web 几秒内被静默终止（`dsh-web.log` 为空、端口不监听，`dsh-daemon start` 报 `dsh web exited during startup`，而手动 `dsh web` 在终端里能正常跑并打印 token）。现在启动器**驻留**为控制台锚点：写完 PID 后继续 attached，dsh web 退出时才随之退出，并记录 `[launcher] pid … starting <node> <args>` 与 `[launcher] dsh web exited (code=… signal=…)` —— 这类静默死亡不再留下空日志。用例改成判别「dsh web 运行期间启动器必须还活着」（对 0.1.43 的实现是红的）。macOS / Linux 行为未变 |
 | 0.1.43 | **0.1.x 与 0.2.x** | **Windows 上终于拿得到带 token 的登录链接**：win32 为了给 dsh web 一个隐藏控制台，一直用 `Start-Process … -RedirectStandardOutput <dsh-web.log>` 拉起它；而 PowerShell 的这个重定向是「匿名管道 + 自己转写」，wrapper 在 `Start-Process` 一返回就退出、读端随之消失 ⇒ 之后 dsh web 的所有输出都被丢弃。dsh web 的 token 行（`dsh web: http://…?token=…`）恰好只在插件 loader settle 之后才打印 ⇒ 永远进不了日志、`.web-auth-url` 永远为空、`status` 恒为 `not captured yet`（两台 Windows、0.1.42 必现，服务器本身健康；POSIX 一直用真实文件句柄，所以不受影响）。现在由生成的 `dsh-web-launch.js` 启动器自己打开日志、把**真实文件句柄**交给 dsh web（继承那个隐藏控制台）、写 PID 后退出；watchdog 与插件 `start` 两处 win32 启动点统一走它，日志轮转改在 node 里做（本代 anchor 恒为 0）。顺带修：`start` 启动前建 profile 目录并等启动器写出 PID，不再「Start-Process 返回 0 就报已启动」；被拒绝的启动（entry 不是 JS）不再先毁掉上一代日志；Start-Process wrapper 的 stderr 落 `watchdog.log`。macOS / Linux 行为未变 |
 | 0.1.42 | **0.1.x 与 0.2.x** | **`status` 分开报告 installed 与 loaded，升级未重启不再谎报「已是新版」**：升级 profile 里的包之后、重启 dsh web 之前，磁盘已经是新版本，运行中的 web 仍在执行旧代码；过去只读磁盘 `package.json`，于是 `Version: 0.1.41` 让人以为新逻辑（例如 GUI 重启改走 launchd）已经生效。现在 web 进程加载插件时写 `$DSH_HOME/daemon/.dsh-plugin-runtime.json`（版本 / PID / 启动时间），两处 status（生成的 `watchdog.js --status` 与 `dsh_daemon_status`）共用同一个 `runtimeVersionLines()` 判定：一致时仍只打印一行 `Version: <v>`；不一致时 `Version: <新> (installed)` + `Loaded:  <旧> (web PID N, started <ISO>) — restart dsh web to apply <新>`；读不到记录（更早版本或 web 未加载插件）时 `Loaded: unknown`，不猜。判定函数按 `Function.prototype.toString()` 注入生成物，模板与插件不会各写一套；`uninstall` 一并清理该记录 |
 | 0.1.41 | **0.1.x 与 0.2.x** | **macOS 上 GUI 重启改由 launchd 执行，新 web 不再继承旧 web 的 TCC 身份**：过去 `spawnWatchdogRestart()` 在 web 进程里 `CP.spawn` 出 `watchdog --restart`，重启后的 web 是旧 web 的子孙进程，而 macOS 把「文稿 / 下载 / 完全磁盘访问」这类授权记在**责任进程**上 ⇒ 从 GUI 点重启后权限时有时无，终端 `dsh-daemon restart` 却正常。现在 darwin 优先 `launchctl submit` 一个 one-shot job（label 按 nonce 唯一），由 launchd 拉起 watchdog 执行重启。submit 的退出码不可信（实测不存在的程序也 exit 0），提交后用 `launchctl list <label>` 校验 ProgramArguments 含本次 nonce 并轮询 `PID`：探针超时/报错只标 `unverified` 且**不回退**，两次确认未注册才回退 native。请求文件可能被 resident watchdog 的 10s tick 抢先消费，故提交前先查 status，命中则报 `resident-watchdog` 或 `launchd:superseded`（都不重复提交）。Linux/Windows、`DSH_DAEMON_NO_SYSTEM=1`、launchctl 缺失、submit 失败仍走原有 native → shell 阶梯，顺序未动。真机（macOS 14.5）：新 web 的父进程是 launchd 名下的一次性 watchdog（PPID 1），`restart-status.spawn.mode=launchd:submit`，`~/Documents` 可读而 `~/Library/Mail` 由可读变 EPERM —— 身份确实换了 |
@@ -648,6 +649,25 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.44 — 启动器驻留为隐藏控制台的锚点（修 0.1.43 的 Windows 回归）
+
+**现场**（Windows，0.1.43）：`status` 显示 `Web server: ❌ unhealthy … (nothing listening)`，watchdog 每 20s 重拉一次、
+每次都 `dsh web is gone before printing its auth token line`；`dsh-daemon start` 报
+`❌ dsh web exited during startup — last log lines:`（后面是空的）；而**手动 `dsh web` 在终端里能正常跑并打印 token**。
+
+**根因**：0.1.43 的启动器 spawn 完 dsh web、写完 PID 就 `child.unref(); process.exit(0)`。Windows 上那个隐藏控制台属于
+**启动器进程**，启动器一退控制台随之消失，附在上面的 dsh web 被静默终止 —— 所以日志一片空白，watchdog 只能看到
+「进程没了」。0.1.43 之前由 `Start-Process` 直接拉起，控制台归 PowerShell 那一层，生命周期恰好覆盖到 dsh web，
+这个耦合没有暴露。
+
+1. **启动器驻留**：写完 PID 后不再退出，继续 attached 到 dsh web，直到子进程退出才跟着退（并保留子进程的退出码语义）。
+2. **自证日志**：启动器先写 `[launcher] pid … starting <node> <args>`，子进程退出时写
+   `[launcher] dsh web exited (code=… signal=…)` —— 静默死亡再也藏不住。
+3. **判别性用例**：`test/web-launcher.test.js` 现在断言「dsh web 运行期间启动器必须还活着」，并等到子进程退出后
+   校验启动器随之退出、日志含退出码记录与 token 行。对 0.1.43 的实现是红的（旧启动器 spawn 后立即 `exit=0`，子进程仍在跑）。
+4. **升级须知**：升级后仍要让 web 换代（`dsh-daemon restart`）；判据是 `dsh-web.log` 里出现
+   `[launcher] pid …` 与 `dsh web: …?token=…` 两行，且 dsh web 不再消失。
+
 ### v0.1.43 — Windows 拿得到带 token 的登录链接
 
 **现场**（Windows，两台，dsh-daemon 0.1.42）：watchdog 正常、`Web server: ✅ healthy … · up 1d`，但 `Web auth URL` 永远是
