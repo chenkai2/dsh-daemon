@@ -26,6 +26,22 @@
 6. 若 CI 失败，**修完重新触发 workflow**（`gh workflow run publish.yml --ref main`），
    **不要**退回本地 `npm publish` 顶一下。
 
+**发版时不要本地预跑全量单测**（2026-12-20 定）：publish.yml 里的
+`npm run test:ci -- --jobs 3` 就是同一套用例，本地再跑一遍只多等约 9 分钟、不改变结果，
+而且容易把「等本地绿灯」误当成发布前置 —— 0.1.43 与 0.1.44 两次都这样白等过。
+
+- 发版链上：commit → tag → Release，**全量交给 Actions**；`npm view` 那一行拿到收敛结论即可。
+- 只有两种情况才在本地跑全量：① Actions 连续失败两次、需要逐文件复现；② 改动本身落在
+  `test/run-suite.js`、`.github/workflows/` 或 `package.json` 的 scripts 上。跑之前先说一句为什么破例。
+- 平时改完代码跑**覆盖改动面的最小集合**（见下节「按改动面选最小用例」），几十秒到两分钟。
+- 需要等 Actions 时，用后台 job 跑 `gh run watch <id> --exit-status`，**不要**在对话里长阻塞等待
+  （`job_output(wait: true)` 一次几分钟那种）；结果回来再向用户汇报。
+
+可直接粘贴给 agent 的提示词：
+
+> 发版时不要本地预跑 `npm run test:ci`：CI 的 publish.yml 跑的就是同一套，本地只跑覆盖改动面的最小用例；
+> 全量只在 CI 连续失败两次、或改到 runner/CI/scripts 时才跑，并说明原因。等 Actions 用后台 job，不要阻塞对话。
+
 `prepublishOnly` 已加硬拦截：非 GitHub Actions 环境（且非 dry-run）直接报错退出。
 
 ## 依赖与 lockfile
@@ -41,3 +57,16 @@
 - `npm run test:ci`：CI 跑的那套（不依赖本机状态）
 - `npm test`：全量，会真实拉起 dsh web 进程，本地跑较慢
 - 修 bug 先让用例红、再转绿；新增行为要带一个能判别旧实现的用例（改坏可复现失败）
+
+**按改动面选最小用例**（本地快验，按需组合；全量留给 CI）：
+
+| 改动落在 | 本地跑 |
+|---|---|
+| 生成的 watchdog 模板 / win32 启动路径 | `node test/version-gate.test.js` + `node test/web-launcher.test.js` + `node test/web-auth-refresh.test.js`（约 1.5 分钟） |
+| `status` / 版本行 / 运行时记录 | `node test/status-version.test.js` + `node test/token-auth.test.js` |
+| 重启入口 / 重启状态机 | `node test/restart-entry.test.js` + `node test/restart-status-race.test.js` |
+| 更新锁 / pnpm 解析 | `node test/update-lock.test.js` + `node test/pnpm-resolution.test.js` |
+| 安装 / 注册项漂移 | `node test/registration-drift.test.js`（Linux 侧加 `-linux`） |
+
+生成的 watchdog 改完顺手验一遍语法：`dsh-daemon install`（或 `node test/harness.js dsh_daemon_install '{"port":31xx}'`）
+写到临时 `DSH_HOME` 后 `node --check <DSH_HOME>/daemon/watchdog.js`。
