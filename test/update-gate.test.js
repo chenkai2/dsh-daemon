@@ -66,8 +66,8 @@ for (const [v, r, want, label] of cases) {
 // ---- 2) package.json 声明了兼容区间，且能被上面的解析器判定 ----------------
 check('package.json 声明了 dsh.requires.dsh',
   !!(pkg.dsh && pkg.dsh.requires && pkg.dsh.requires.dsh), JSON.stringify(pkg.dsh));
-check('声明的区间可被解析（对 0.2.1 判定为满足）',
-  dshRangeSatisfied('0.2.1', pkg.dsh.requires.dsh) === true, String(pkg.dsh.requires.dsh));
+check('声明的区间可被解析（对 0.4.0-rc.1 判定为满足）',
+  dshRangeSatisfied('0.4.0-rc.1', pkg.dsh.requires.dsh) === true, String(pkg.dsh.requires.dsh));
 
 // ---- 3) 模板接线：生成脚本里真的有门禁与错误细分 --------------------------
 check('模板内联了 dshRangeSatisfied', src.includes('dshRangeSatisfied.toString()'));
