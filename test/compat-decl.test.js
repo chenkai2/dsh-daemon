@@ -36,9 +36,12 @@ check('自动路径不带 force，只有 --apply 带 force',
 const fnStart = src.indexOf('function dshRangeSatisfied');
 const fnEnd = src.indexOf('function extractTokenUrl', fnStart);
 const dshRangeSatisfied = new Function(src.slice(fnStart, fnEnd) + '\nreturn dshRangeSatisfied;')();
-check('声明的区间对 0.2.1-rc.2 判定为满足', dshRangeSatisfied('0.2.1-rc.2', range) === true, range);
+check('声明的区间对 0.4.0-rc.1 判定为满足', dshRangeSatisfied('0.4.0-rc.1', range) === true, range);
 check('声明的区间拒绝 0.1.1', dshRangeSatisfied('0.1.1', range) === false, range);
 check('声明的区间拒绝 0.3.0', dshRangeSatisfied('0.3.0', range) === false, range);
+
+check('inject 用的是 std:timer（0.4.0 起 timer 服务改名，旧名会让插件 pending）',
+  src.includes('inject: ["tools", "shell", "fs", "std:timer", "webServer", "agents", "jobs"]'));
 
 console.log(failures ? `\nFAILED (${failures})` : '\ncompat-decl tests passed (published package must declare dsh.requires.dsh)');
 process.exit(failures ? 1 : 0);
