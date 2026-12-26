@@ -46,7 +46,7 @@ self-healing background service.
 After install, `dsh web`:
 
 - starts automatically on login (LaunchAgent `RunAtLoad` / systemd `WantedBy=default.target` / cron `@reboot`),
-- restarts automatically after sleep/wake,
+- resumes health checks after sleep/wake,
 - self-heals: a watchdog health-checks `http://127.0.0.1:<port>/health` every 10 s (configurable) and restarts the server after 3 consecutive failures,
 - tolerates slow boots: while a freshly launched `dsh web` is inside its **startup grace** (`DSH_DAEMON_STARTUP_GRACE`, default 5m) health misses never count towards a restart and the process is never killed,
 - survives this session: the watchdog is a standalone generated script, not an in-memory plugin.
@@ -145,7 +145,7 @@ runs on any Node ≥ 18, no session required):
 - at startup, launches the web server (`node <dsh> web --port <port>`, detached, output to `logs/dsh-web.log`) if `http://127.0.0.1:<port>/health` is not OK;
 - then every 10 s (configurable via `DSH_DAEMON_HEALTH_INTERVAL`):
   - skips when `.daemon-stopped` exists (user paused monitoring) or `.daemon-restart.lock` is fresh (< 120 s, a restart is in progress);
-  - restarts the server when a tick gap exceeds 90 s (sleep/wake);
+  - resumes normal health checks after sleep/wake and keeps a healthy web process running;
   - logs "still starting" (never kills, never counts failures) while the process is alive inside its **startup grace** (`.dsh-web.started` younger than `DSH_DAEMON_STARTUP_GRACE`, default 5m) — a `dsh web` with a large plugin set or cold caches can take tens of seconds to minutes before it serves `/health`, and the old hard 90 s verdict made it impossible to start;
   - restarts immediately when the process is gone (crash, `EADDRINUSE` during plugin activation, OOM) instead of waiting out the failure threshold;
   - restarts the server after 3 consecutive failed health checks (process alive past the grace but never healthy);

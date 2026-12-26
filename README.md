@@ -45,7 +45,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 安装后，`dsh web` 将：
 
 - 登录时自动启动（LaunchAgent `RunAtLoad` / systemd `WantedBy=default.target` / cron `@reboot`）
-- 睡眠唤醒后自动重启
+- 睡眠唤醒后恢复健康检查
 - 自愈：watchdog 每 **10 秒**（可配置）健康检查一次 `http://127.0.0.1:<port>/health`，连续 3 次失败后重启服务
 - 慢启动安全：刚拉起的 `dsh web` 处在**启动宽限期**（`DSH_DAEMON_STARTUP_GRACE`，默认 5 分钟）内时，健康检查失败不计入重启阈值，进程也不会被杀
 - 不依赖当前会话：watchdog 是独立生成的脚本，而非内存中的插件
@@ -114,7 +114,7 @@ dsh 侧与 daemon 交互的接口只有三处：web 启动参数、`/health` 探
 - 启动时若 `http://127.0.0.1:<port>/health` 不健康，则拉起 web 服务（`node <dsh> web --port <port>`，分离运行，输出到 `logs/dsh-web.log`）
 - 之后每 10 秒（可通过 `DSH_DAEMON_HEALTH_INTERVAL` 配置）：
   - 存在 `.daemon-stopped`（用户暂停监控）或 `.daemon-restart.lock` 较新（< 120 秒，重启进行中）时跳过；
-  - tick 间隔超过 90 秒（睡眠唤醒）时重启服务；
+  - 睡眠唤醒后按正常策略检查服务，健康的 Web 进程继续运行；
   - 服务仍在**启动宽限期**内（`.dsh-web.started` 距今 < `DSH_DAEMON_STARTUP_GRACE`，默认 5 分钟）且进程存活时，只记录「仍在启动」，不计失败、不重启——大插件集/冷缓存的 `dsh web` 可能几十秒到几分钟才对外提供 `/health`，旧的「90 秒判死」会让它永远起不来；
   - 进程已消失（崩溃、激活期 `EADDRINUSE`、OOM）时立刻重启，不等满 3 次失败；
   - 连续 3 次健康检查失败后重启服务（进程存活但超过宽限期仍未健康）；
