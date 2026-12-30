@@ -37,11 +37,15 @@ const fnStart = src.indexOf('function dshRangeSatisfied');
 const fnEnd = src.indexOf('function extractTokenUrl', fnStart);
 const dshRangeSatisfied = new Function(src.slice(fnStart, fnEnd) + '\nreturn dshRangeSatisfied;')();
 check('声明的区间对 0.4.0-rc.1 判定为满足', dshRangeSatisfied('0.4.0-rc.1', range) === true, range);
+check('声明的区间对旧版 dsh 0.1.5-rc.1 判定为满足', dshRangeSatisfied('0.1.5-rc.1', range) === true, range);
 check('声明的区间拒绝 0.1.1', dshRangeSatisfied('0.1.1', range) === false, range);
-check('声明的区间拒绝 0.3.0', dshRangeSatisfied('0.3.0', range) === false, range);
+check('声明的区间拒绝 0.5.0', dshRangeSatisfied('0.5.0', range) === false, range);
 
-check('inject 用的是 std:timer（0.4.0 起 timer 服务改名，旧名会让插件 pending）',
-  src.includes('inject: ["tools", "shell", "fs", "std:timer", "webServer", "agents", "jobs"]'));
+check('inject 不强制声明 timer / std:timer（旧版 dsh 没有 std:timer，硬注入会 pending）',
+  src.includes('inject: ["tools", "shell", "fs", "webServer", "agents", "jobs"]') &&
+  !/inject:\s*\[[^\]]*["']?(?:std:)?timer["']?/.test(src));
+check('sleep() 在没有 timer 服务时回落到 setTimeout',
+  src.includes('await new Promise(function (r) { setTimeout(r, ms); });'));
 
 console.log(failures ? `\nFAILED (${failures})` : '\ncompat-decl tests passed (published package must declare dsh.requires.dsh)');
 process.exit(failures ? 1 : 0);
