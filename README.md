@@ -2,6 +2,7 @@
 
 | dsh-daemon | 支撑的 dsh | 说明 |
 |---|---|---|
+| 0.1.49 | **0.1.x ~ 0.4.x** | **恢复对旧版 dsh 的兼容（修复 0.1.47/0.1.48 被更新门槛拦住）**：0.1.47 为适配 dsh 0.4 把 `inject` 的 `timer` 改成 `std:timer`，导致新版本只能声明 `>=0.4.0-alpha.2`，dsh 0.1.5-rc.1 等旧环境执行 `dsh-daemon update` 被 `incompatible` 拦住。现在 `inject` 不再强制要求 timer 服务名，`sleep()` 用 `ctx.get('std:timer') || ctx.get('timer')` 防御性读取并回落到 `setTimeout`；`dsh.requires.dsh` 恢复为 `>=0.1.2-alpha.1 <0.5.0`（设置页重启按钮的分组槽位仍会按 dsh 版本自动降级）。 |
 | 0.1.48 | **0.4.x**（0.4.0-alpha.2 起） | **macOS 常驻 watchdog 始终由 launchd 拉起（TCC 身份不再随插件升级丢失）**：`regenerateWatchdogIfStale` / `doStart` / 安装兜底过去会从 web 进程里 `nohup` 重启 watchdog，使 launchd job 变成 `not running`、常驻 watchdog 成为继承旧 web/Terminal 链身份的孤儿；它自动重启 web 后，新 web 读 `~/Documents` 再次 `EPERM`。现在 macOS 上所有常驻 watchdog 启动/重启都走 `launchctl`（已注册用 `kickstart -k`，plist 变化或未注册用 `unload` + `load -w`），启动前先停掉不属于 launchd 的存活 watchdog 并校验 `launchctl list` PID 与 `.dsh-watchdog.pid` 一致；插件每次启动也会比对两者，发现孤儿自动迁回并记 `reconciled watchdog supervisor`。仅 launchd 确实起不来时才回退 `nohup` 并显式写明 TCC 身份会跟随 web 进程。 |
 | 0.1.47 | **0.4.x**（0.4.0-alpha.2 起） | **timer 服务改名 `std:timer`**：dsh 0.4.0-alpha.2 把 cordis 的 timer 服务移进 `std` 命名空间（服务键 `timer` → `std:timer`，`ctx.timer` → `ctx.std.timer`），插件 `inject` 里还写着 `timer` 就会永远 `pending (waiting for service: timer)`、`/health` 404。现在 `inject` 用 `std:timer`，`sleep()` 依次读 `ctx.std.timer` / `ctx.get('std:timer')` / `ctx.get('timer')`（老 dsh 仍可用），`dsh.requires.dsh` 抬到 `>=0.4.0-alpha.2 <0.5.0`。 |
 | 0.1.46 | **0.1.x 与 0.2.x** | **`reinstall` 之后的状态显示不再错位**：`uninstall`（reinstall 的前半步）删掉了 `.web-auth-url` / `.dsh-web.logoffset`，却把 `.dsh-web.started` 留着 ⇒ 新脚本起来后 status 把**上一代**的年龄当成「当前已 up 16m」；同时它默认还删 `.dsh-plugin-runtime.json`，而它描述的那个 web 进程并没有被停（uninstall 只停 watchdog）⇒ 明明能报 `Loaded: 0.1.44`，却退化成 `Loaded: unknown`。现在「一代」的四个状态文件（pid / started / anchor / auth URL）整组删，运行时标记只在 purge 时删（读者本来就只信活 pid）。 |
@@ -653,6 +654,22 @@ runner 自身也有用例（`test/runner-self.test.js`，两种模式都跑）�
 `--budget` 拼错、`--budget` 指向本轮不执行的文件、CI 下两个逃生门直接 exit 2）、
 预算 60% 自报，和两道表自检（跑一份临时拷贝、把预算改成 `0` 或塞一个假 key，断言
 exit 2 / 警告真的会触发）。
+### v0.1.49 — 恢复对 dsh 0.1.x 的兼容，不再被更新门槛拦住
+
+**现场**（另一台机器，dsh 0.1.5-rc.1 + daemon 0.1.46）：`dsh-daemon update` 报
+`⛔ requires dsh >=0.4.0-alpha.2 <0.5.0, installed 0.1.5-rc.1`，无法升级到 0.1.48。
+
+**根因**：0.1.47 把 `inject` 的 `timer` 改成了 `std:timer` 以适配 dsh 0.4 的服务改名，但这让插件本身
+只能在新版 dsh 上加载，于是 `dsh.requires.dsh` 被抬高到 `>=0.4.0-alpha.2`。实际上插件只用到 timer 的
+`timeout()`；按钮的分组槽位早已按 dsh 版本自适应降级，不应成为硬门槛。
+
+1. `inject` 移除 timer 服务名（不再要求 `std:timer` 或 `timer`）；
+2. `sleep()` 通过 `ctx.get('std:timer') || ctx.get('timer')` 防御性读取，读不到时回落 `setTimeout`
+   （旧实现 timer 缺失会直接返回、不等待）；
+3. `package.json` 的 `dsh.requires.dsh` 恢复为 `>=0.1.2-alpha.1 <0.5.0`，同时覆盖 0.1.x / 0.2.x / 0.4.x；
+4. `test/compat-decl.test.js` / `test/update-gate.test.js` 更新并通过；用无 timer 服务的 ctx 加载插件也能
+   注册全部 9 个工具。
+
 ### v0.1.48 — macOS 常驻 watchdog 不再被 nohup 拉回旧的 TCC 身份
 
 **现场**（macOS，0.1.47）：插件升级后重启 web，daemon 仍正常，但会话里读 `~/Documents`、`~/Desktop` 全部

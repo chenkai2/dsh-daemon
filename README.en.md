@@ -2,6 +2,7 @@
 
 | dsh-daemon | Supported dsh | Notes |
 |---|---|---|
+| 0.1.49 | **0.1.x – 0.4.x** | **Restores compatibility with older dsh (fixes 0.1.47/0.1.48 blocked by the update gate)**: 0.1.47 changed `inject` from `timer` to `std:timer` for dsh 0.4, so newer releases could only declare `>=0.4.0-alpha.2` and dsh 0.1.5-rc.1 machines were blocked as `incompatible` by `dsh-daemon update`. `inject` no longer requires a timer service name; `sleep()` reads `ctx.get('std:timer') || ctx.get('timer')` defensively and falls back to `setTimeout`; `dsh.requires.dsh` is restored to `>=0.1.2-alpha.1 <0.5.0` (the settings restart button's grouped slot still degrades by dsh version automatically). |
 | 0.1.48 | **0.4.x** (since 0.4.0-alpha.2) | **On macOS the resident watchdog always stays owned by launchd (TCC identity survives plugin upgrades)**: `regenerateWatchdogIfStale` / `doStart` / the install fallback used to restart the watchdog with `nohup` from inside the web process, leaving the launchd job `not running` and the watchdog an orphan that inherited the old web/Terminal chain's identity; every web it later launched got that identity and `EPERM` on `~/Documents` again. All macOS resident watchdog start/restart paths now go through `launchctl` (`kickstart -k` when registered, `unload` + `load -w` when the plist changed or the job is not loaded), stop a live watchdog not owned by launchd before starting, and verify the PID in `launchctl list` matches `.dsh-watchdog.pid`. Every plugin boot compares the live PID with the launchd job PID and moves an orphan back under launchd (`reconciled watchdog supervisor`). Only when launchd truly fails does it fall back to `nohup`, with an explicit log line that the TCC identity will follow the web process. |
 | 0.1.47 | **0.4.x** (since 0.4.0-alpha.2) | **timer service renamed to `std:timer`**: dsh 0.4.0-alpha.2 moved cordis' timer service into the `std` namespace (service key `timer` → `std:timer`, `ctx.timer` → `ctx.std.timer`), so a plugin still injecting `timer` stays `pending (waiting for service: timer)` forever and `/health` answers 404. `inject` now uses `std:timer`, `sleep()` reads `ctx.std.timer` / `ctx.get('std:timer')` / `ctx.get('timer')` (older dsh still works), and `dsh.requires.dsh` is raised to `>=0.4.0-alpha.2 <0.5.0`. |
 | 0.1.46 | **0.1.x and 0.2.x** | **`status` no longer shows the wrong generation after `reinstall`**: `uninstall` (the first half of a reinstall) deleted `.web-auth-url` / `.dsh-web.logoffset` but kept `.dsh-web.started`, so the fresh script reported the **previous** generation's age as `up 16m`; it also deleted `.dsh-plugin-runtime.json` by default even though the web process it names keeps running (uninstall only stops the watchdog), degrading a known `Loaded: 0.1.44` into `Loaded: unknown`. The four per-generation files (pid / started / anchor / auth URL) are now removed as a group, and the runtime marker only goes on a full purge (the reader only trusts a live pid anyway). |
@@ -784,6 +785,22 @@ the three things that must never be silently ignored (a mistyped `--budget` unde
 hatches refused under CI), the >60% budget self-report, and the two table guards
 (run a temporary copy with a `0` budget or a fake key and assert the exit code /
 warning really fire).
+### v0.1.49 — compatibility with dsh 0.1.x restored (no longer blocked by the update gate)
+
+**Field report** (another machine: dsh 0.1.5-rc.1 + daemon 0.1.46): `dsh-daemon update` reported
+`⛔ requires dsh >=0.4.0-alpha.2 <0.5.0, installed 0.1.5-rc.1` and refused to upgrade to 0.1.48.
+
+**Root cause**: 0.1.47 changed `inject` from `timer` to `std:timer` to follow the dsh 0.4 service rename, which made
+the plugin itself load only on newer dsh and forced `dsh.requires.dsh` up to `>=0.4.0-alpha.2`. The plugin only uses
+timer's `timeout()`; the restart button's grouped slot already degrades by dsh version and should not be a hard gate.
+
+1. `inject` drops the timer service name (no longer requires `std:timer` or `timer`);
+2. `sleep()` reads `ctx.get('std:timer') || ctx.get('timer')` defensively and falls back to `setTimeout` (missing
+   timer used to return immediately without waiting);
+3. `dsh.requires.dsh` in `package.json` is restored to `>=0.1.2-alpha.1 <0.5.0` (0.1.x / 0.2.x / 0.4.x);
+4. `test/compat-decl.test.js` / `test/update-gate.test.js` updated and passing; a ctx with no timer service still
+   loads the plugin and registers all 9 tools.
+
 ### v0.1.48 — the macOS resident watchdog stays under launchd (no more TCC identity loss)
 
 **Field report** (macOS, 0.1.47): after a plugin upgrade restarted web, reads of `~/Documents` / `~/Desktop` failed with
