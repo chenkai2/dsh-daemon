@@ -16,7 +16,8 @@
 //   B  `.dsh-web.logoffset` anchors the run; status says "stale" (template and
 //      plugin); B3: a base past EOF must fall back to the whole file
 //      (= this run) and never report a foreign token
-//   C  the resident watchdog self-heals a lost .web-auth-url without a 2nd popup
+//   C  after a simulated suspend, the resident watchdog keeps the healthy
+//      web process and self-heals a lost .web-auth-url without a 2nd popup
 //   D  browser open is throttled per GENERATION, not per process
 //   E  --restart with no token line terminates fast with
 //      `Web auth URL: not captured yet ...` within AUTH_WAIT (default 20s)
@@ -450,19 +451,35 @@ function makeCtx(registered) {
     fs.writeFileSync(daemonFile('.dsh-web.logoffset'), goodOffset);
     fs.writeFileSync(daemonFile('.web-auth-url'), goodAuthUrl);
 
-    // ===== C: resident watchdog self-heals a lost .web-auth-url ============
+    // ===== C: a long tick gap does not restart a healthy web ===============
     const opensBeforeHeal = opens().length;
     const startsBeforeC = starts().length;
     const logBeforeHeal = logText().length;
     try { fs.unlinkSync(daemonFile('.web-auth-url')); } catch (e) { /* absent */ }
-    residentWatchdog = spawn(process.execPath, [watchdogJs], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Jump the watchdog's wall clock on the first health tick. This simulates
+    // a suspend without slowing the test down or changing real system time.
+    const simulateWake = path.join(tmp, 'simulate-wake.cjs');
+    fs.writeFileSync(simulateWake, `
+      const now = Date.now;
+      const schedule = global.setInterval;
+      global.setInterval = (tick, delay) => {
+        global.setInterval = schedule;
+        return schedule(() => {
+          Date.now = () => now() + 120_000;
+          return tick();
+        }, delay);
+      };
+    `);
+    residentWatchdog = spawn(process.execPath, ['--require', simulateWake, watchdogJs],
+      { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     let wdOut = '';
     residentWatchdog.stdout.on('data', (d) => { wdOut += d; });
     residentWatchdog.stderr.on('data', (d) => { wdOut += d; });
     const healed = await waitFor(() => currentAuthUrl() === aExpect, 25000);
     check('C 删掉 .web-auth-url 后一个健康 tick 内被写回本代 token', healed,
       'file=' + (currentAuthUrl() || '<absent>') + ' expect=' + aExpect + ' wd=' + brief(wdOut) + ' log=' + brief(logText(), 4));
-    check('C 自愈没有重启 web（start 事件数不变）', starts().length === startsBeforeC,
+    check('C 模拟唤醒后没有重启健康的 web（PID 和 start 事件数不变）',
+      pidFromFile('.dsh-web.pid') === aPid && starts().length === startsBeforeC,
       'before=' + startsBeforeC + ' after=' + starts().length + ' events=' + JSON.stringify(webEvents().slice(-4)));
     // A self-heal re-seeds the SAME generation: it must not pop a second tab.
     // Anchor this NEGATIVE assertion on an observed decision line, never on a
