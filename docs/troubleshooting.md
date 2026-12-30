@@ -245,11 +245,20 @@ dsh-daemon status
 
 **这个版本怎么绕开**：macOS 上先把同一份 watchdog 命令交给 launchd（`launchctl submit -l com.deepseek-ai.dsh-restart-<nonce> -o <watchdog.log> -e <watchdog.log> -- <node> <watchdog.js> --restart --from-request --nonce=<nonce>`），重启由 **launchd 启动的一次性 watchdog（node）** 执行，TCC 记在那个 launchd job 上，不再是旧 web。**不是**「launchd 本体拥有身份」——launchd 只是启动者，被记账的是它拉起的 node。launchctl 缺失、submit 失败或 job 未注册时，仍回退老的分离 spawn（诊断见上）。
 
+**常驻 watchdog 也必须一直是 launchd 的进程**（第二个坑，2026-12-30 补）：只在 GUI 重启那一下走 launchd 还不够。插件升级触发 `regenerateWatchdogIfStale` 时，旧实现会杀掉常驻 watchdog，再从**当前 web 进程里**用 `nohup` 拉起新 watchdog；`doStart` / 安装兜底也会 `nohup`。这样拉起的常驻 watchdog 不在 launchd 名下：它的 TCC 身份跟随旧 web / Terminal 链，而且 launchd 的 `com.deepseek-ai.dsh-watchdog` job 变成 `not running`。等它自动重启 web 时，新 web 继承的是这个孤儿的身份，于是 `~/Documents` 再次 `EPERM`——12-27 的「从终端重启就好了」只是暂时回到 Terminal 链，12-29 凌晨 watchdog 自动拉起 web 后又坏了。
+
+  现在的约定：
+  - macOS 上常驻 watchdog 的**所有启动/重启路径**（`install`、`start`、注册漂移修复、升级重生成）都走 `launchctl`（已注册用 `kickstart -k gui/<uid>/com.deepseek-ai.dsh-watchdog`，plist 变化或未注册用 `unload` + `load -w`），不再从 web 进程 `nohup`；
+  - 启动前先停掉**不在 launchd 名下**的存活 watchdog（否则 launchd 新实例会被单实例保护直接 `exit 0`），再验证 `launchctl list` 的 PID 与 `.dsh-watchdog.pid` 一致；
+  - 插件每次启动的漂移检查也会比对「pid 文件里的存活 PID」与「launchd job 的 PID」，发现孤儿就迁回 launchd，并记一行 `[plugin] reconciled watchdog supervisor (...)`；
+  - 只有 launchd 确实起不来（`launchctl load` 失败、`launchd` 不可用）才回落 `nohup`，并且日志会明确写 `fell back to nohup — macOS TCC identity will follow this web process`，不再静默丢身份。
+
 **前提与已知限制**：
 
-- 只对**正常 launchd 注册**的 watchdog 成立：`launchctl list com.deepseek-ai.dsh-watchdog` 能查到。正常注册时 resident watchdog 本身就是 launchd 拉起的，请求可能已被它先消费（或本 nonce 已进入终态，`spawn.mode=resident-watchdog`）身份也没问题；但 install / `doStart` 的 `nohup` 兜底会从 web 里起一个 resident watchdog，那条路径起的 watchdog 仍是旧身份（靠它消费请求的重启也仍是旧身份）——属于 follow-up，**不在**本次覆盖范围；遇到先 `dsh-daemon reinstall`，让 watchdog 回到 launchd 名下。
+- 只对**正常 launchd 注册**的 watchdog 成立：`launchctl list com.deepseek-ai.dsh-watchdog` 能查到且带 `PID`（`state = running`）。如果只有旧版遗留的孤儿 watchdog（`launchctl list` 无 PID、`ps` 里 watchdog 的父进程是 1 或旧 web），先升级到含本修复的版本并跑一次 `dsh-daemon reinstall`（或在升级后重启一次 web 让插件启动自愈）；日志里应看到 `launchd pid ...` / `reconciled watchdog supervisor`，此时 `~/.dsh/daemon/.dsh-watchdog.pid` 与 launchd job 的 PID 相同。正常注册时 resident watchdog 本身就是 launchd 拉起的，请求可能已被它先消费（或本 nonce 已进入终态，`spawn.mode=resident-watchdog`）身份也没问题。
 - launchd job 只继承 launchd 的环境（`HOME`/`PATH`/`SHELL`/`TMPDIR`/`USER`），**没有** `LANG`、代理变量和 `DSH_*`；watchdog 用自己的 env 拼 web env ⇒ 经这条路径重启后 web 看不到它们。已装 LaunchAgent、watchdog 由 launchd 拉起的机器本来如此；要保留就把变量写进 plist 的 `EnvironmentVariables`（`reinstall` 会重生成 plist，手工改动会丢）。
 - submit 的 job 退出后 label 仍留在 `launchctl list`；下一次提交前会 best-effort 清扫（`pid` 为空且 nonce 时间戳超过 10 分钟），清扫失败不影响本次重启。
+- TCC 授权是给**责任进程**的：本机给 `node` 补的「文稿/下载」权限只对 launchd 拉起的 node 链生效；若用 nvm/fnm 切了 node 版本（可执行文件路径变了），需要在「系统设置 → 隐私与安全性 → 完全磁盘访问 / 文件与文件夹」里给新的 node 路径重新授权。判断是否仍是 launchd 身份：`launchctl list com.deepseek-ai.dsh-watchdog` 有 `PID` 且等于 `.dsh-watchdog.pid`。
 
 **处置 / 验证**：
 
@@ -257,6 +266,7 @@ dsh-daemon status
 - 在同一条会话里再读一次 `~/Documents`：可读即目标达成。`~/Library/Mail` 通常变 `EPERM`（FDA 授权一般给 Terminal 那类身份），属预期旁证，不是回归；责任进程仍以 `~/Documents` 探针与 TCC 日志为准。
 - 仍被拒 ⇒ 先按「前提」核对 watchdog 的注册来源，再 `dsh-daemon reinstall` 后重试。
 - 判断是否走过回退：`grep '\[restart\] launchd' ~/.dsh/daemon/logs/watchdog.log`（`submit failed` / `unavailable` / `resident watchdog already consumed` 各一行）。
+- 判断常驻 watchdog 是否被迁回 launchd：`grep -E 'reconciled watchdog supervisor|launchd watchdog restart failed|launchd start failed' ~/.dsh/daemon/logs/watchdog.log | tail`；再比对 `launchctl list com.deepseek-ai.dsh-watchdog` 的 `PID` 与 `cat ~/.dsh/daemon/.dsh-watchdog.pid`。
 
 ---
 
